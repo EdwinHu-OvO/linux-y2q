@@ -93,6 +93,20 @@ convert_from_efi_time(efi_time_t *eft, struct rtc_time *wtime)
 		return false;
 	wtime->tm_year = eft->year - 1900;
 
+	/* Validate the calendar before a timezone conversion normalizes it. */
+	if (wtime->tm_mday > rtc_month_days(wtime->tm_mon, eft->year))
+		return false;
+
+	if (eft->timezone != EFI_UNSPECIFIED_TIMEZONE) {
+		if (eft->timezone < -1440 || eft->timezone > 1440)
+			return false;
+
+		/* EFI reports local time; the RTC class and hctosys use UTC. */
+		rtc_time64_to_tm(rtc_tm_to_time64(wtime) +
+				(time64_t)eft->timezone * 60, wtime);
+		return true;
+	}
+
 	/* day in the year [1-365]*/
 	wtime->tm_yday = compute_yday(eft);
 
@@ -167,6 +181,9 @@ static int efi_set_time(struct device *dev, struct rtc_time *tm)
 	efi_status_t status;
 	efi_time_t eft;
 
+	if (!efi_rt_services_supported(EFI_RT_SUPPORTED_SET_TIME))
+		return -EOPNOTSUPP;
+
 	convert_to_efi_time(tm, &eft);
 
 	status = efi.set_time(&eft);
@@ -204,7 +221,7 @@ static int efi_procfs(struct device *dev, struct seq_file *seq)
 		seq_puts(seq, "Timezone\t: unspecified\n");
 	else
 		/* XXX fixme: convert to string? */
-		seq_printf(seq, "Timezone\t: %u\n", eft.timezone);
+		seq_printf(seq, "Timezone\t: %d\n", eft.timezone);
 
 	if (test_bit(RTC_FEATURE_ALARM, rtc->features)) {
 		seq_printf(seq,
