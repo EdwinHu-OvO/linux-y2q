@@ -32,6 +32,10 @@ properties:
       - const: bi_tcxo_ao
       - const: sleep_clk
 
+  power-domains:
+    maxItems: 1
+    description: CX power domain supplying the controller
+
 required:
   - compatible
   - clocks
