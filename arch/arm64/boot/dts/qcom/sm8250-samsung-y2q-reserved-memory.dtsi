@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * y2q KOR board-id 14 fixed reg ranges, cross-checked against recovered
+ * Android/TWRP live FDTs and protected by y2q MemoryMapLib. The overlapping
+ * display ramdump is subsumed by cont-splash; Android dynamic pools are
+ * not copied. Remote processors remain disabled pending firmware validation.
+ */
+/ {
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		hyp_mem: memory@80000000 {
+			no-map;
+			reg = <0x0 0x80000000 0x0 0x600000>;
+		};
+
+		xbl_aop_mem: memory@80603000 {
+			no-map;
+			reg = <0x0 0x80603000 0x0 0x25d000>;
+		};
+
+		cmd_db: memory@80860000 {
+			compatible = "qcom,cmd-db";
+			no-map;
+			reg = <0x0 0x80860000 0x0 0x20000>;
+		};
+
+		res-xbl-uefi-log-region@80880000 {
+			no-map;
+			reg = <0x0 0x80880000 0x0 0x14000>;
+		};
+
+		smem_mem: memory@80900000 {
+			no-map;
+			reg = <0x0 0x80900000 0x0 0x200000>;
+		};
+
+		removed_mem: memory@80b00000 {
+			no-map;
+			reg = <0x0 0x80b00000 0x0 0x6300000>;
+		};
+
+		slpi_mem: memory@89200000 {
+			no-map;
+			reg = <0x0 0x89200000 0x0 0x1500000>;
+		};
+
+		adsp_mem: memory@8a700000 {
+			no-map;
+			reg = <0x0 0x8a700000 0x0 0x2c00000>;
+		};
+
+		spss_mem: memory@8d300000 {
+			no-map;
+			reg = <0x0 0x8d300000 0x0 0x100000>;
+		};
+
+		npu_mem: memory@8d400000 {
+			no-map;
+			reg = <0x0 0x8d400000 0x0 0x500000>;
+		};
+
+		video_mem: memory@8d900000 {
+			no-map;
+			reg = <0x0 0x8d900000 0x0 0x500000>;
+		};
+
+		cvp_mem: memory@8de00000 {
+			no-map;
+			reg = <0x0 0x8de00000 0x0 0x500000>;
+		};
+
+		cdsp_mem: memory@8e300000 {
+			no-map;
+			reg = <0x0 0x8e300000 0x0 0x1a00000>;
+		};
+
+		camera_mem: memory@8fd00000 {
+			no-map;
+			reg = <0x0 0x8fd00000 0x0 0x500000>;
+		};
+
+		wlan_mem: memory@90200000 {
+			no-map;
+			reg = <0x0 0x90200000 0x0 0x100000>;
+		};
+
+		ipa_fw_mem: memory@90300000 {
+			no-map;
+			reg = <0x0 0x90300000 0x0 0x10000>;
+		};
+
+		ipa_gsi_mem: memory@90310000 {
+			no-map;
+			reg = <0x0 0x90310000 0x0 0xa000>;
+		};
+
+		gpu_mem: memory@9031a000 {
+			no-map;
+			reg = <0x0 0x9031a000 0x0 0x2000>;
+		};
+
+		cdsp_secure_heap: memory@90400000 {
+			no-map;
+			reg = <0x0 0x90400000 0x0 0x600000>;
+		};
+
+		cont-splash-region@9c000000 {
+			no-map;
+			reg = <0x0 0x9c000000 0x0 0x2300000>;
+		};
+
+		dfps-data-region@9e300000 {
+			no-map;
+			reg = <0x0 0x9e300000 0x0 0x100000>;
+		};
+
+		sec-debug-region@9f000000 {
+			no-map;
+			reg = <0x0 0x9f000000 0x0 0x800000>;
+		};
+
+		ss-plog-region@9f800000 {
+			no-map;
+			reg = <0x0 0x9f800000 0x0 0x200000>;
+		};
+
+		ramoops@9fa00000 {
+			compatible = "ramoops";
+			no-map;
+			reg = <0x0 0x9fa00000 0x0 0x100000>;
+			record-size = <0x4000>;
+			console-size = <0x40000>;
+			ftrace-size = <0x40000>;
+			pmsg-size = <0x40000>;
+		};
+
+		hdm-region@9fb00000 {
+			no-map;
+			reg = <0x0 0x9fb00000 0x0 0x1000>;
+		};
+
+		kaslr-region@a0001000 {
+			no-map;
+			reg = <0x0 0xa0001000 0x0 0x1000>;
+		};
+
+		tima-region@b0100000 {
+			no-map;
+			reg = <0x0 0xb0100000 0x0 0x100000>;
+		};
+
+		rkp-region@b0200000 {
+			no-map;
+			reg = <0x0 0xb0200000 0x0 0x200000>;
+		};
+
+		uh-heap-region@b0400000 {
+			no-map;
+			reg = <0x0 0xb0400000 0x0 0x2000000>;
+		};
+
+		sec-debug-rdx-bootdev@100000000 {
+			no-map;
+			reg = <0x1 0x0 0x0 0xad00000>;
+		};
+
+		/* Retain the phandle for the disabled upstream ADSP/FastRPC node. */
+		adsp_rpc_remote_heap_mem: adsp-rpc-remote-heap {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0 0x80000000 0 0x80000000>;
+			reusable;
+			alignment = <0 0x400000>;
+			size = <0 0x800000>;
+			status = "disabled";
+		};
+	};
+};
