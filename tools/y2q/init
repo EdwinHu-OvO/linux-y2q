@@ -1,0 +1,291 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export HOME=/root TERM=linux
+
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts /dev/shm /proc /sys /run /tmp /newroot
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
+# /dev/console writes are not printk records and are absent from ramoops.
+# Keep init diagnostics in kmsg even if neither UDC nor UFS is usable.
+exec </dev/console >/dev/console 2>&1
+if [ -c /dev/kmsg ]; then
+    echo on > /proc/sys/kernel/printk_devkmsg 2>/dev/null || true
+    exec >/dev/kmsg 2>&1
+fi
+echo 'Y2Q INIT: starting kernel / USB diagnostics (ACM controlling tty fix)'
+mkdir -p /sys/fs/pstore
+mount -t tmpfs tmpfs /run 2>/dev/null || true
+mkdir -p /run/y2q
+if mount -t pstore pstore /sys/fs/pstore 2>/dev/null; then
+    echo 'pstore: mounted'
+else
+    echo 'pstore: mount failed or unavailable'
+fi
+mount -t tmpfs tmpfs /tmp 2>/dev/null || true
+
+collect_pstore() {
+    DEST="$1"
+    mkdir -p "${DEST%/*}" 2>/dev/null || return 0
+    : > "$DEST" 2>/dev/null || return 0
+    FOUND=0
+    for RECORD in /sys/fs/pstore/*; do
+        [ -f "$RECORD" ] || continue
+        FOUND=1
+        echo "===== pstore: $RECORD =====" >> "$DEST"
+        cat "$RECORD" >> "$DEST"
+        echo >> "$DEST"
+    done
+    if [ "$FOUND" = 0 ]; then
+        echo 'pstore: no records' >> "$DEST"
+    fi
+}
+
+collect_pstore /run/y2q/pstore.log
+echo 'pstore: records copied to /run/y2q/pstore.log'
+
+echo
+echo 'Y2Q MAINLINE: UFS ROOT BRING-UP'
+uname -a
+echo "cmdline: $(cat /proc/cmdline)"
+echo "model: $(cat /proc/device-tree/model 2>/dev/null)"
+
+# Keep each write small enough for a /dev/kmsg record. In particular, a
+# deferred-probe list can be larger than one cat(1) write accepts there.
+dump_file() {
+    [ -r "$1" ] || return 0
+    while IFS= read -r diag_line || [ -n "$diag_line" ]; do
+        printf '%s\n' "$diag_line"
+    done < "$1"
+}
+
+dump_probe_state() {
+    echo 'Y2Q DIAG: provider/consumer bindings'
+    for dev in \
+        /sys/bus/platform/devices/psci \
+        /sys/bus/platform/devices/b220000.interrupt-controller \
+        /sys/bus/platform/devices/18200000.rsc \
+        /sys/bus/platform/devices/18200000.rsc:* \
+        /sys/bus/platform/devices/100000.clock-controller \
+        /sys/bus/platform/devices/f100000.pinctrl \
+        /sys/bus/platform/devices/c440000.spmi \
+        /sys/bus/platform/devices/a6f8800.usb \
+        /sys/bus/platform/devices/a600000.usb \
+        /sys/bus/platform/devices/88e3000.phy \
+        /sys/bus/platform/devices/1d84000.ufshc \
+        /sys/bus/platform/devices/1d87000.phy; do
+        [ -e "$dev" ] || continue
+        echo "device: $dev"
+        if [ -L "$dev/driver" ]; then
+            readlink "$dev/driver"
+        else
+            echo 'driver: unbound'
+        fi
+        [ ! -r "$dev/waiting_for_supplier" ] || \
+            echo "waiting_for_supplier=$(cat "$dev/waiting_for_supplier")"
+    done
+    echo 'Y2Q DIAG: deferred probes'
+    dump_file /sys/kernel/debug/devices_deferred
+    echo 'Y2Q DIAG: UDCs'
+    ls /sys/class/udc 2>/dev/null || true
+    for udc in /sys/class/udc/*; do
+        [ -e "$udc" ] || continue
+        echo "UDC: $udc"
+        dump_file "$udc/uevent"
+        dump_file "$udc/state"
+    done
+}
+
+# Linux owns the peripheral controller after ExitBootServices.  Keep the
+# rescue path reachable through the same CDC ACM class that firmware exposes.
+setup_acm_gadget() {
+    echo 'CDC ACM: mounting configfs and waiting up to 30 seconds for UDC'
+    mkdir -p /sys/kernel/config
+    mount -t configfs none /sys/kernel/config || return 1
+
+    UDC=""
+    for attempt in 1 2 3 4 5 6 7 8 9 10 \
+                   11 12 13 14 15 16 17 18 19 20 \
+                   21 22 23 24 25 26 27 28 29 30; do
+        UDC=$(ls /sys/class/udc 2>/dev/null | head -n 1)
+        [ -n "$UDC" ] && break
+        sleep 1
+    done
+    [ -n "$UDC" ] || {
+        echo 'CDC ACM: no UDC registered'
+        dump_probe_state
+        return 1
+    }
+
+    G=/sys/kernel/config/usb_gadget/y2q
+    mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409" || return 1
+    mkdir -p "$G/functions/acm.usb0" || return 1
+    echo 0x1d6b > "$G/idVendor" || return 1
+    echo 0x0104 > "$G/idProduct" || return 1
+    echo y2q > "$G/strings/0x409/serialnumber" || return 1
+    echo Samsung > "$G/strings/0x409/manufacturer" || return 1
+    echo 'y2q Linux CDC ACM' > "$G/strings/0x409/product" || return 1
+    echo 'CDC ACM console' > "$G/configs/c.1/strings/0x409/configuration" || return 1
+    ln -s "$G/functions/acm.usb0" "$G/configs/c.1/acm.usb0" || return 1
+
+    # Configfs attributes report a size even when their value is empty.
+    # A newly created gadget is unbound; unbinding it would return ENODEV.
+    if [ -n "$(cat "$G/UDC")" ]; then
+        echo '' > "$G/UDC" || return 1
+    fi
+    echo "$UDC" > "$G/UDC" || {
+        echo "CDC ACM: bind failed on $UDC"
+        return 1
+    }
+    echo "CDC ACM: bound to $UDC; host enumeration still needs verification"
+    echo "CDC ACM: state=$(cat "/sys/class/udc/$UDC/state") tty=/dev/ttyGS0"
+    ACM_READY=1
+}
+
+find_part_by_name() {
+    for u in /sys/class/block/*/uevent; do
+        [ -r "$u" ] || continue
+        name=$(sed -n 's/^PARTNAME=//p' "$u")
+        [ "$name" = "$1" ] || continue
+        node=${u%/uevent}
+        node=${node##*/}
+        [ -b "/dev/$node" ] || continue
+        echo "/dev/$node"
+        return 0
+    done
+    return 1
+}
+
+mount_userdata() {
+    echo 'UFS: waiting up to 30 seconds for PARTNAME=userdata'
+    ROOT=""
+    for attempt in 1 2 3 4 5 6 7 8 9 10 \
+                   11 12 13 14 15 16 17 18 19 20 \
+                   21 22 23 24 25 26 27 28 29 30; do
+        ROOT=$(find_part_by_name userdata)
+        [ -n "$ROOT" ] && break
+        sleep 1
+    done
+    [ -n "$ROOT" ] || {
+        echo 'UFS: GPT PARTNAME=userdata did not appear'
+        echo 'UFS: block devices:'
+        for uevent in /sys/class/block/*/uevent; do
+            [ -r "$uevent" ] || continue
+            cat "$uevent"
+        done
+        return 1
+    }
+
+    echo "UFS: userdata is $ROOT"
+    for fs in ext4 f2fs; do
+        echo "rootfs: trying $fs"
+        if mount -t "$fs" -o rw "$ROOT" /newroot; then
+            ROOTFS=$fs
+            echo "rootfs: mounted $ROOT as $fs"
+            persist_boot_log
+            return 0
+        fi
+        umount /newroot 2>/dev/null || true
+    done
+    echo "rootfs: unable to mount $ROOT as ext4 or f2fs"
+    return 1
+}
+
+persist_boot_log() {
+    LOG=/newroot/var/log/y2q/initramfs.log
+    mkdir -p /newroot/var/log/y2q 2>/dev/null || return 0
+    {
+        echo
+        echo '===== y2q initramfs boot ====='
+        date
+        echo "cmdline: $(cat /proc/cmdline 2>/dev/null)"
+        echo "rootfs: $ROOT ($ROOTFS)"
+        echo '--- mounts ---'
+        cat /proc/mounts
+        echo '--- block devices ---'
+        for uevent in /sys/class/block/*/uevent; do
+            [ -r "$uevent" ] || continue
+            cat "$uevent"
+        done
+        echo '--- probe state ---'
+        dump_probe_state
+        echo '--- dmesg ---'
+        dmesg
+        echo '--- pstore ---'
+        cat /run/y2q/pstore.log 2>/dev/null || true
+        echo '===== end initramfs boot ====='
+    } >> "$LOG" 2>&1
+    sync
+}
+
+rescue_shell() {
+    echo 'Y2Q rescue shell: userdata remains at /newroot when mounted'
+    dump_probe_state
+    if [ "$ACM_READY" = 1 ] && [ -e /dev/ttyGS0 ]; then
+        echo 'Y2Q rescue shell is also available on /dev/ttyGS0'
+        while :; do
+            # cttyhack prefers console/active and reopens tty0. Use stdin
+            # itself as the controlling tty, and launch in the foreground:
+            # ash background jobs inherit ignored SIGINT/SIGQUIT, which
+            # would prevent Ctrl-C from terminating foreground commands.
+            setsid -c /bin/sh -c 'echo "Y2Q ACM: interactive shell on ttyGS0"; exec /bin/sh -i' \
+                </dev/ttyGS0 >/dev/ttyGS0 2>&1
+            sleep 1
+        done
+    fi
+    while :; do
+        setsid cttyhack /bin/sh -i </dev/console >/dev/console 2>&1
+        sleep 1
+    done
+}
+
+ACM_READY=0
+USB_DEBUG=0
+case " $(cat /proc/cmdline) " in
+    *' y2q.usb_debug=1 '*) USB_DEBUG=1 ;;
+esac
+if [ "$USB_DEBUG" = 1 ]; then
+    . /usb-debug.sh
+    # This process does no disk I/O or MMIO; a blocked capture must not
+    # make a live kernel look frozen on the framebuffer console again.
+    usb_debug_heartbeat &
+    setup_usb_trace
+fi
+setup_acm_gadget || echo 'CDC ACM: setup failed; continuing with UFS/rescue'
+ROOT_MOUNTED=0
+if mount_userdata; then
+    ROOT_MOUNTED=1
+fi
+if [ "$USB_DEBUG" = 1 ]; then
+    echo 'Y2Q USB DEBUG: staying in initramfs; mounted userdata is at /newroot'
+    usb_debug_capture &
+    rescue_shell
+fi
+[ "$ROOT_MOUNTED" = 1 ] || rescue_shell
+
+ROOT_INIT=""
+for candidate in /init /sbin/init /bin/init /bin/sh; do
+    if [ -x "/newroot$candidate" ]; then
+        ROOT_INIT=$candidate
+        break
+    fi
+done
+
+if [ -z "$ROOT_INIT" ]; then
+    echo 'rootfs: no executable /init, /sbin/init, /bin/init or /bin/sh'
+    rescue_shell
+fi
+
+echo "rootfs: switch_root to $ROOT_INIT ($ROOTFS)"
+if [ "$ROOT_INIT" = /bin/sh ]; then
+    exec switch_root -c /dev/console /newroot "$ROOT_INIT" -i </dev/console >/dev/console 2>&1
+else
+    exec switch_root -c /dev/console /newroot "$ROOT_INIT" </dev/console >/dev/console 2>&1
+fi
+
+echo 'rootfs: switch_root returned unexpectedly'
+rescue_shell

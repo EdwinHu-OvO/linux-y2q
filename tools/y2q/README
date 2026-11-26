@@ -1,0 +1,37 @@
+y2q Linux development tools
+==========================
+
+Kernel, DT sources and EFI RTC changes belong in this Linux checkout.
+The current H2 configuration is arch/arm64/configs/y2q_defconfig:
+
+  make O=../out/y2q-kernel ARCH=arm64 LLVM=1 y2q_defconfig
+  make O=../out/y2q-kernel ARCH=arm64 LLVM=1 -j12 Image qcom/sm8250-samsung-y2q.dtb
+
+Run these commands from the Linux checkout. Use a fresh O= directory for a
+new experiment. Standard kernel make builds do not need a firmware checkout.
+
+build_h2.py packages the kernel, Linux-built DTB, diagnostic BusyBox initramfs
+and staged systemd-boot entries into --out/ESP. It requires an existing static
+AArch64 BusyBox, static musl compiler wrapper and host build tools; use --help
+for their explicit paths. It generates the canonical EFI/DTB file as well as
+the H2 payload copy. It never deploys files, mounts partitions or reboots.
+
+build.py is the historical minimal/one-CPU bootstrap entry. minimal.config,
+y2q-linux.conf and start-linux.nsh retain that diagnostic mode; they are not
+the current H2 default. The old standalone minimal DTS is obsolete: both
+builders use arch/arm64/boot/dts/qcom/sm8250-samsung-y2q.dts through kbuild.
+
+serial.py and capture_h2.py access a device only when explicitly invoked.
+Capture storage preparation requires --prepare-storage; review the scoped
+CPU/storage workload and obtain device authorization before using it.
+check_h2_storage.py runs its tests only in a temporary host directory.
+
+UEFI drivers, MemoryMapLib, firmware image checks, Android boot DTB inputs
+and the build-only Linux DT snapshot remain in Mu-Silicium. Its DeviceTree
+sync.py copies Linux sources one way and refuses drift. Firmware cross-checks
+need both repositories; Linux image/DTB/config builds do not.
+
+Per-device evidence, logs, build output and workspace technical reports stay
+outside this source repository. Importing a tested input into Git does not
+create a new device validation result. Keep upstream source attribution and
+licenses when changing the board description.
