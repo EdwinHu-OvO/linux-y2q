@@ -155,6 +155,13 @@
 			regulator-max-microvolt = <3008000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
+
+		vreg_l18a_0p9: ldo18 {
+			regulator-name = "vreg_l18a_0p9";
+			regulator-min-microvolt = <800000>;
+			regulator-max-microvolt = <920000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
 	};
 };
 
@@ -176,6 +183,35 @@
 		reg = <0x25>;
 		interrupt-parent = <&max77705>;
 		interrupts = <3>;
+		vbus-supply = <&max77705_otg_vbus>;
+
+		connector {
+			compatible = "usb-c-connector";
+			power-role = "dual";
+			data-role = "dual";
+			try-power-role = "sink";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					max77705_usbc_hs_in: endpoint {
+						remote-endpoint = <&usb_1_dwc3_hs_out>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+
+					max77705_usbc_ss_in: endpoint {
+						remote-endpoint = <&usb_1_qmpphy_out>;
+					};
+				};
+			};
+		};
 	};
 
 	/* MAX77705 ModelGauge m5 fuel gauge (r14 fg_resistor=<2> => 5 mOhm). */
@@ -206,6 +242,10 @@
 		monitored-battery = <&battery>;
 		interrupt-parent = <&max77705>;
 		interrupts = <0>;
+
+		max77705_otg_vbus: otg-vbus {
+			regulator-name = "max77705-otg-vbus";
+		};
 	};
 };
 
@@ -225,6 +265,11 @@
 		input-enable;
 		bias-pull-up;
 	};
+};
+
+&pon {
+	mode-bootloader = <0x2>;
+	mode-recovery = <0x1>;
 };
 
 &pon_pwrkey {
@@ -270,18 +315,19 @@
 	};
 };
 
-/* The Samsung MAX77705 Type-C/PD path has no board support here yet. */
 &usb_1 {
-	qcom,select-utmi-as-pipe-clk;
 	status = "okay";
 };
 
 &usb_1_dwc3 {
-	dr_mode = "peripheral";
-	maximum-speed = "high-speed";
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
 	status = "okay";
-	phys = <&usb_1_hsphy>;
-	phy-names = "usb2-phy";
+};
+
+&usb_1_dwc3_hs_out {
+	remote-endpoint = <&max77705_usbc_hs_in>;
 };
 
 &usb_1_hsphy {
@@ -300,6 +346,16 @@
 	qcom,hs-output-impedance-micro-ohms = <0>;
 	qcom,ls-fs-output-impedance-bp = <0>;
 	status = "okay";
+};
+
+&usb_1_qmpphy {
+	vdda-phy-supply = <&vreg_l18a_0p9>;
+	vdda-pll-supply = <&vreg_l9a_1p2>;
+	status = "okay";
+};
+
+&usb_1_qmpphy_out {
+	remote-endpoint = <&max77705_usbc_ss_in>;
 };
 
 /* Register MDSS_GDSC and its MMCX parent without registering/reparenting
