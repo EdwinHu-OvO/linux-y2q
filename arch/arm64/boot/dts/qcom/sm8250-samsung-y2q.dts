@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /dts-v1/;
 
+#include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 #include "sm8250.dtsi"
 #include "pm8150.dtsi"
@@ -64,6 +65,20 @@
 			debounce-interval = <15>;
 			linux,can-disable;
 		};
+	};
+
+	/* y2q r14 stock battery data: 4500 mAh pack, 4.38 V float, 4.43 V OVP,
+	 * 1.9 A charging limit, 3.4 V nominal min design.
+	 */
+	battery: battery {
+		compatible = "simple-battery";
+		device-chemistry = "lithium-ion";
+		voltage-min-design-microvolt = <3400000>;
+		voltage-max-design-microvolt = <4380000>;
+		over-voltage-threshold-microvolt = <4430000>;
+		charge-full-design-microamp-hours = <4500000>;
+		constant-charge-voltage-max-microvolt = <4380000>;
+		constant-charge-current-max-microamp = <1900000>;
 	};
 
 	vph_pwr: regulator-vph-pwr {
@@ -143,7 +158,66 @@
 	};
 };
 
+&gpi_dma0 {
+	status = "okay";
+};
+
+&qupv3_id_0 {
+	status = "okay";
+};
+
+&i2c0 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	/* MAX77705 USB Type-C / MUIC controller (USBC IRQ 3 on max77705). */
+	max77705_usbc: usbc@25 {
+		compatible = "maxim,max77705-usbc";
+		reg = <0x25>;
+		interrupt-parent = <&max77705>;
+		interrupts = <3>;
+	};
+
+	/* MAX77705 ModelGauge m5 fuel gauge (r14 fg_resistor=<2> => 5 mOhm). */
+	fuel-gauge@36 {
+		compatible = "maxim,max77705-battery";
+		reg = <0x36>;
+		interrupt-parent = <&max77705>;
+		interrupts = <2>;
+		power-supplies = <&max77705_charger>;
+		shunt-resistor-micro-ohms = <5000>;
+	};
+
+	/* MAX77705 top PMIC / interrupt controller on y2q r14 (PM8150L GPIO11). */
+	max77705: pmic@66 {
+		compatible = "maxim,max77705";
+		reg = <0x66>;
+		interrupt-parent = <&pm8150l_gpios>;
+		interrupts = <11 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-controller;
+		#interrupt-cells = <1>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&max77705_int_default>;
+	};
+
+	max77705_charger: charger@69 {
+		compatible = "maxim,max77705-charger";
+		reg = <0x69>;
+		monitored-battery = <&battery>;
+		interrupt-parent = <&max77705>;
+		interrupts = <0>;
+	};
+};
+
 &pm8150l_gpios {
+	max77705_int_default: max77705-int-default-state {
+		pins = "gpio11";
+		function = "normal";
+		power-source = <1>;
+		input-enable;
+		bias-pull-up;
+	};
+
 	vol_up_n: vol-up-n-state {
 		pins = "gpio3";
 		function = "normal";
