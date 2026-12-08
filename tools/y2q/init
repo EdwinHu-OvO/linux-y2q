@@ -76,6 +76,11 @@ dump_probe_state() {
         /sys/bus/platform/devices/a6f8800.usb \
         /sys/bus/platform/devices/a600000.usb \
         /sys/bus/platform/devices/88e3000.phy \
+        /sys/bus/platform/devices/88e8000.phy \
+        /sys/bus/i2c/devices/0-0025 \
+        /sys/bus/i2c/devices/0-0036 \
+        /sys/bus/i2c/devices/0-0066 \
+        /sys/bus/i2c/devices/0-0069 \
         /sys/bus/platform/devices/1d84000.ufshc \
         /sys/bus/platform/devices/1d87000.phy; do
         [ -e "$dev" ] || continue
@@ -103,23 +108,9 @@ dump_probe_state() {
 # Linux owns the peripheral controller after ExitBootServices.  Keep the
 # rescue path reachable through the same CDC ACM class that firmware exposes.
 setup_acm_gadget() {
-    echo 'CDC ACM: mounting configfs and waiting up to 30 seconds for UDC'
+    echo 'CDC ACM: configuring configfs gadget and checking UDC'
     mkdir -p /sys/kernel/config
-    mount -t configfs none /sys/kernel/config || return 1
-
-    UDC=""
-    for attempt in 1 2 3 4 5 6 7 8 9 10 \
-                   11 12 13 14 15 16 17 18 19 20 \
-                   21 22 23 24 25 26 27 28 29 30; do
-        UDC=$(ls /sys/class/udc 2>/dev/null | head -n 1)
-        [ -n "$UDC" ] && break
-        sleep 1
-    done
-    [ -n "$UDC" ] || {
-        echo 'CDC ACM: no UDC registered'
-        dump_probe_state
-        return 1
-    }
+    mount -t configfs none /sys/kernel/config 2>/dev/null || true
 
     G=/sys/kernel/config/usb_gadget/y2q
     mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409" || return 1
@@ -130,7 +121,20 @@ setup_acm_gadget() {
     echo Samsung > "$G/strings/0x409/manufacturer" || return 1
     echo 'y2q Linux CDC ACM' > "$G/strings/0x409/product" || return 1
     echo 'CDC ACM console' > "$G/configs/c.1/strings/0x409/configuration" || return 1
-    ln -s "$G/functions/acm.usb0" "$G/configs/c.1/acm.usb0" || return 1
+    [ -e "$G/configs/c.1/acm.usb0" ] || ln -s "$G/functions/acm.usb0" "$G/configs/c.1/acm.usb0" || return 1
+    ACM_READY=1
+
+    UDC=""
+    for attempt in 1 2 3 4 5; do
+        UDC=$(ls /sys/class/udc 2>/dev/null | head -n 1)
+        [ -n "$UDC" ] && break
+        sleep 1
+    done
+    [ -n "$UDC" ] || {
+        echo 'CDC ACM: no UDC present yet (may be in USB Host mode); watcher will bind on Device attach'
+        dump_probe_state
+        return 0
+    }
 
     # Configfs attributes report a size even when their value is empty.
     # A newly created gadget is unbound; unbinding it would return ENODEV.
@@ -142,8 +146,7 @@ setup_acm_gadget() {
         return 1
     }
     echo "CDC ACM: bound to $UDC; host enumeration still needs verification"
-    echo "CDC ACM: state=$(cat "/sys/class/udc/$UDC/state") tty=/dev/ttyGS0"
-    ACM_READY=1
+    echo "CDC ACM: state=$(cat "/sys/class/udc/$UDC/state") speed=$(cat "/sys/class/udc/$UDC/current_speed" 2>/dev/null) tty=/dev/ttyGS0"
 }
 
 find_part_by_name() {
@@ -225,15 +228,17 @@ persist_boot_log() {
 rescue_shell() {
     echo 'Y2Q rescue shell: userdata remains at /newroot when mounted'
     dump_probe_state
-    if [ "$ACM_READY" = 1 ] && [ -e /dev/ttyGS0 ]; then
-        echo 'Y2Q rescue shell is also available on /dev/ttyGS0'
+    if [ "$ACM_READY" = 1 ]; then
+        echo 'Y2Q rescue shell is also available on /dev/ttyGS0 (tracks DRP role switches)'
         while :; do
             # cttyhack prefers console/active and reopens tty0. Use stdin
             # itself as the controlling tty, and launch in the foreground:
             # ash background jobs inherit ignored SIGINT/SIGQUIT, which
             # would prevent Ctrl-C from terminating foreground commands.
-            setsid -c /bin/sh -c 'echo "Y2Q ACM: interactive shell on ttyGS0"; exec /bin/sh -i' \
-                </dev/ttyGS0 >/dev/ttyGS0 2>&1
+            if [ -c /dev/ttyGS0 ]; then
+                setsid -c /bin/sh -c 'echo "Y2Q ACM: interactive shell on ttyGS0"; exec /bin/sh -i' \
+                    </dev/ttyGS0 >/dev/ttyGS0 2>&1
+            fi
             sleep 1
         done
     fi

@@ -42,6 +42,7 @@ def main():
     parser.add_argument("--cc", type=Path, required=True)
     parser.add_argument("--host-bin", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=12)
+    parser.add_argument("--payload-dir", default="H3")
     parser.add_argument("--entry-name", default="y2q-h3-p1.conf")
     parser.add_argument("--title", default="y2q H3-P1 foundation")
     args = parser.parse_args()
@@ -70,7 +71,7 @@ def main():
     run(base + ["y2q_defconfig"])
     run(base + [f"-j{args.jobs}", "Image", "scripts_dtc", "qcom/sm8250-samsung-y2q.dtb"])
 
-    payload = out / "ESP/H3"
+    payload = out / "ESP" / args.payload_dir
     payload.mkdir(parents=True, exist_ok=True)
     shutil.copy2(kernel / "arch/arm64/boot/Image", payload / "Image.efi")
     shutil.copy2(kernel / "arch/arm64/boot/dts/qcom/sm8250-samsung-y2q.dtb",
@@ -99,8 +100,9 @@ def main():
 
     entries = out / "ESP/loader/entries"
     entries.mkdir(parents=True, exist_ok=True)
+    pdir_bs = args.payload_dir.replace("/", "\\")
     options = (
-        r"efi=debug memblock=debug initrd=\H3\initramfs.cpio.gz rdinit=/init "
+        f"efi=debug memblock=debug initrd=\\{pdir_bs}\\initramfs.cpio.gz rdinit=/init "
         r"root=PARTLABEL=userdata rootwait console=tty0 earlycon=efifb loglevel=4 "
         r"printk.time=1 printk.devkmsg=on panic=5 oops=panic y2q.usb_debug=1 "
         'dyndbg="file drivers/i2c/busses/i2c-qcom-geni.c +p; '
@@ -108,12 +110,15 @@ def main():
         'file drivers/mfd/max77705.c +p; '
         'file drivers/usb/typec/max77705.c +p; '
         'file drivers/power/supply/max77705_charger.c +p; '
-        'file drivers/power/supply/max17042_battery.c +p"'
+        'file drivers/power/supply/max17042_battery.c +p; '
+        'file drivers/usb/dwc3/drd.c +p; '
+        'file drivers/usb/dwc3/dwc3-qcom-legacy.c +p; '
+        'file drivers/phy/qualcomm/phy-qcom-qmp-combo.c +p"'
     )
     (entries / args.entry_name).write_text(
         f"title {args.title}\n"
         "architecture aa64\n"
-        "efi /H3/Image.efi\n"
+        f"efi /{args.payload_dir}/Image.efi\n"
         "# Standard firmware FDT; no dtb= override and no bring-up workarounds.\n"
         f"options {options}\n"
     )

@@ -19,9 +19,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+/* Linux UAPI reboot(2) constants (standalone for musl without kernel headers). */
+#define Y2Q_REBOOT_MAGIC1	0xfee1deadU
+#define Y2Q_REBOOT_MAGIC2	672274793U
+#define Y2Q_REBOOT_CMD_RESTART	0x01234567U
+#define Y2Q_REBOOT_CMD_RESTART2	0xa1b2c3d4U
 
 /* Linux UAPI ABI definitions (standalone for musl sysroot without kernel headers). */
 #define I2C_M_RD		0x0001
@@ -306,10 +313,28 @@ done:
 	return 0;
 }
 
+static int cmd_reboot(const char *mode)
+{
+	long rc;
+
+	sync();
+	if (mode && mode[0])
+		rc = syscall(SYS_reboot, Y2Q_REBOOT_MAGIC1, Y2Q_REBOOT_MAGIC2,
+			     Y2Q_REBOOT_CMD_RESTART2, mode);
+	else
+		rc = syscall(SYS_reboot, Y2Q_REBOOT_MAGIC1, Y2Q_REBOOT_MAGIC2,
+			     Y2Q_REBOOT_CMD_RESTART, NULL);
+	if (rc < 0) {
+		perror("reboot");
+		return 1;
+	}
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 2) {
-		fprintf(stderr, "Usage: h3-probe keys [seconds] | usbc-ro | usbc-ctrl1-read | usbc-switch-usb\n");
+		fprintf(stderr, "Usage: h3-probe keys [seconds] | usbc-ro | usbc-ctrl1-read | usbc-switch-usb | reboot [mode]\n");
 		return 2;
 	}
 	if (strcmp(argv[1], "keys") == 0)
@@ -320,6 +345,8 @@ int main(int argc, char **argv)
 		return cmd_usbc_ctrl1_read();
 	if (strcmp(argv[1], "usbc-switch-usb") == 0)
 		return cmd_usbc_switch_usb();
+	if (strcmp(argv[1], "reboot") == 0)
+		return cmd_reboot(argc >= 3 ? argv[2] : NULL);
 	fprintf(stderr, "Unknown subcommand: %s\n", argv[1]);
 	return 2;
 }

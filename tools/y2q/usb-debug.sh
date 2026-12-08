@@ -2,17 +2,49 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Sourced by /init only for y2q.usb_debug=1. No raw MMIO or role changes.
 
+count_usb_devs() {
+    set -- /sys/bus/usb/devices/*/idVendor
+    if [ -r "$1" ]; then
+        echo "$#"
+    else
+        echo 0
+    fi
+}
+
 usb_debug_heartbeat() {
+    G=/sys/kernel/config/usb_gadget/y2q
+    # Push initial screen status below S20+ top rounded display corners.
+    if [ -w /dev/tty0 ]; then
+        printf '\n\n\n\n\n\n=== y2q H3-A1 USB/Type-C live monitor ===\n' > /dev/tty0 2>/dev/null || true
+    fi
     while :; do
         read -r alive_uptime alive_idle < /proc/uptime
         alive_state=unregistered
         alive_speed=unknown
+        first_udc=""
         for alive_udc in /sys/class/udc/*; do
             [ -r "$alive_udc/state" ] || continue
-            alive_state=$(cat "$alive_udc/state")
-            alive_speed=$(cat "$alive_udc/current_speed")
+            first_udc=${alive_udc##*/}
+            alive_state=$(cat "$alive_udc/state" 2>/dev/null)
+            alive_speed=$(cat "$alive_udc/current_speed" 2>/dev/null)
         done
-        echo "Y2Q ALIVE: uptime=$alive_uptime UDC=$alive_state speed=$alive_speed"
+        # Auto-rebind configfs ACM gadget if UDC appeared/reappeared after DRP Host->Device switch.
+        if [ -n "$first_udc" ] && [ -w "$G/UDC" ]; then
+            bound_udc=$(cat "$G/UDC" 2>/dev/null)
+            if [ -z "$bound_udc" ]; then
+                echo "$first_udc" > "$G/UDC" 2>/dev/null && \
+                    echo "CDC ACM: re-bound $first_udc after role switch"
+            fi
+        fi
+        tc_orient=$(cat /sys/class/typec/port0/orientation 2>/dev/null)
+        tc_drole=$(cat /sys/class/typec/port0/data_role 2>/dev/null)
+        tc_prole=$(cat /sys/class/typec/port0/power_role 2>/dev/null)
+        host_devs=$(count_usb_devs)
+        status_line="Y2Q ALIVE: up=$alive_uptime UDC=$alive_state/$alive_speed TC=${tc_orient:-?}/${tc_drole:-?}/${tc_prole:-?} usb_devs=$host_devs"
+        echo "$status_line"
+        if [ -w /dev/tty0 ]; then
+            printf '%s\n' "$status_line" > /dev/tty0 2>/dev/null || true
+        fi
         sleep 5
     done
 }
@@ -54,7 +86,7 @@ usb_debug_state() {
         done
     done
     echo '--- runtime PM ---'
-    for diag_dev in a6f8800.usb a600000.usb 88e3000.phy 1d84000.ufshc 1d87000.phy af00000.clock-controller; do
+    for diag_dev in a6f8800.usb a600000.usb 88e3000.phy 88e8000.phy 1d84000.ufshc 1d87000.phy af00000.clock-controller; do
         for diag_attr in control runtime_status runtime_active_time runtime_suspended_time; do
             diag_path="/sys/bus/platform/devices/$diag_dev/power/$diag_attr"
             echo "$diag_path:"
@@ -87,10 +119,26 @@ usb_debug_state() {
     echo '--- typec ---'
     for diag_tc in /sys/class/typec/port*; do
         [ -e "$diag_tc" ] || continue
-        for diag_attr in orientation data_role power_role power_operation_mode; do
+        for diag_attr in orientation data_role power_role power_operation_mode supports_usb_power_delivery usb_power_delivery_revision; do
             [ -r "$diag_tc/$diag_attr" ] || continue
             echo "${diag_tc##*/}/$diag_attr=$(cat "$diag_tc/$diag_attr" 2>/dev/null)"
         done
+    done
+    echo '--- USB host devices ---'
+    for diag_udev in /sys/bus/usb/devices/*; do
+        [ -r "$diag_udev/idVendor" ] || continue
+        echo "${diag_udev##*/}: vid=$(cat "$diag_udev/idVendor" 2>/dev/null) pid=$(cat "$diag_udev/idProduct" 2>/dev/null) spd=$(cat "$diag_udev/speed" 2>/dev/null) cls=$(cat "$diag_udev/bDeviceClass" 2>/dev/null) mfg=$(cat "$diag_udev/manufacturer" 2>/dev/null) prod=$(cat "$diag_udev/product" 2>/dev/null)"
+    done
+    echo '--- SCSI/USB block devices ---'
+    for diag_blk in /sys/class/block/sd*; do
+        [ -e "$diag_blk" ] || continue
+        bname=${diag_blk##*/}
+        bsize=$(cat "$diag_blk/size" 2>/dev/null)
+        bvend=$(cat "$diag_blk/device/vendor" 2>/dev/null)
+        bmod=$(cat "$diag_blk/device/model" 2>/dev/null)
+        brem=$(cat "$diag_blk/removable" 2>/dev/null)
+        bpart=$(sed -n 's/^PARTNAME=//p' "$diag_blk/uevent" 2>/dev/null)
+        echo "$bname: sectors=$bsize rem=$brem vend=$bvend model=$bmod part=$bpart"
     done
     echo '--- input devices ---'
     if [ -x /bin/h3-probe ]; then
