@@ -88,12 +88,19 @@ static const struct simple_mfd_data maxim_max5970 = {
 	.mfd_cell_size = ARRAY_SIZE(max5970_cells),
 };
 
+static const struct regmap_config max77705_fg_regmap_config = {
+	.reg_bits = 8,
+	.val_bits = 16,
+	.val_format_endian = REGMAP_ENDIAN_LITTLE,
+};
+
 static const struct mfd_cell max77705_sensor_cells[] = {
 	{ .name = "max77705-battery" },
 	{ .name = "max77705-hwmon", },
 };
 
 static const struct simple_mfd_data maxim_mon_max77705 = {
+	.regmap_config = &max77705_fg_regmap_config,
 	.mfd_cell = max77705_sensor_cells,
 	.mfd_cell_size = ARRAY_SIZE(max77705_sensor_cells),
 };
