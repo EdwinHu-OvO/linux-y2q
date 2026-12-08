@@ -84,6 +84,34 @@ usb_debug_state() {
     dump_file /sys/kernel/debug/regulator/regulator_summary
     echo '--- deferred probes ---'
     dump_file /sys/kernel/debug/devices_deferred
+    echo '--- typec ---'
+    for diag_tc in /sys/class/typec/port*; do
+        [ -e "$diag_tc" ] || continue
+        for diag_attr in orientation data_role power_role power_operation_mode; do
+            [ -r "$diag_tc/$diag_attr" ] || continue
+            echo "${diag_tc##*/}/$diag_attr=$(cat "$diag_tc/$diag_attr" 2>/dev/null)"
+        done
+    done
+    echo '--- input devices ---'
+    if [ -x /bin/h3-probe ]; then
+        /bin/h3-probe keys 0 2>&1 || true
+    fi
+    echo '--- power_supply ---'
+    for diag_ps in /sys/class/power_supply/*; do
+        [ -e "$diag_ps" ] || continue
+        echo "$diag_ps/uevent:"
+        dump_file "$diag_ps/uevent"
+    done
+    echo '--- thermal zones ---'
+    for diag_tz in /sys/class/thermal/thermal_zone*; do
+        [ -e "$diag_tz" ] || continue
+        echo "${diag_tz##*/}: type=$(cat "$diag_tz/type" 2>/dev/null) temp=$(cat "$diag_tz/temp" 2>/dev/null)"
+    done
+    echo '--- cpufreq ---'
+    for diag_pol in /sys/devices/system/cpu/cpufreq/policy*; do
+        [ -e "$diag_pol" ] || continue
+        echo "${diag_pol##*/}: gov=$(cat "$diag_pol/scaling_governor" 2>/dev/null) cur=$(cat "$diag_pol/scaling_cur_freq" 2>/dev/null) hw=$(cat "$diag_pol/cpuinfo_cur_freq" 2>/dev/null)"
+    done
 }
 
 usb_debug_capture() {
