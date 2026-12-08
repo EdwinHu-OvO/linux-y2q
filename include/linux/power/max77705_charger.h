@@ -9,7 +9,10 @@
 #ifndef __MAX77705_CHARGER_H
 #define __MAX77705_CHARGER_H __FILE__
 
+#include <linux/mutex.h>
 #include <linux/regmap.h>
+
+struct regulator_dev;
 
 /* MAX77705_CHG_REG_CHG_INT */
 #define MAX77705_BYP_I		(0)
@@ -188,6 +191,12 @@ struct max77705_charger_data {
 	struct workqueue_struct *wqueue;
 	struct work_struct	chgin_work;
 	struct power_supply	*psy_chg;
+	struct mutex		lock;
+	struct regulator_dev	*otg_rdev;
+	int			byp_irq;
+	unsigned int		saved_mode;
+	bool			otg_enabled;
+	bool			byp_irq_enabled;
 };
 
 #endif /* __MAX77705_CHARGER_H */

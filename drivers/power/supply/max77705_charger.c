@@ -7,6 +7,7 @@
  * Battery charger driver for MAXIM 77705 charger/power-supply.
  */
 
+#include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
@@ -17,6 +18,8 @@
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
+#include <linux/regulator/consumer.h>
+#include <linux/regulator/driver.h>
 
 static const char *max77705_charger_model		= "max77705";
 static const char *max77705_charger_manufacturer	= "Maxim Integrated";
@@ -73,6 +76,100 @@ static irqreturn_t max77705_aicl_irq(int irq, void *irq_drv_data)
 	return IRQ_HANDLED;
 }
 
+static int max77705_charger_unlock_locked(struct max77705_charger_data *chg)
+{
+	unsigned int prot = 0;
+	int ret;
+
+	lockdep_assert_held(&chg->lock);
+
+	ret = regmap_field_read(chg->rfield[MAX77705_CHGPROT], &prot);
+	if (ret)
+		return ret;
+	if (prot == MAX77705_CHGPROT_UNLOCKED)
+		return 0;
+
+	ret = regmap_field_write(chg->rfield[MAX77705_CHGPROT],
+				 MAX77705_CHGPROT_UNLOCKED);
+	if (ret)
+		return ret;
+
+	msleep(20);
+
+	ret = regmap_field_read(chg->rfield[MAX77705_CHGPROT], &prot);
+	if (ret)
+		return ret;
+
+	return prot == MAX77705_CHGPROT_UNLOCKED ? 0 : -EIO;
+}
+
+static int max77705_otg_disable_locked(struct max77705_charger_data *chg,
+				       bool wait_discharge)
+{
+	unsigned int restore_mode;
+	int ret;
+
+	lockdep_assert_held(&chg->lock);
+
+	if (chg->byp_irq_enabled) {
+		disable_irq_nosync(chg->byp_irq);
+		chg->byp_irq_enabled = false;
+	}
+
+	ret = max77705_charger_unlock_locked(chg);
+	if (ret)
+		dev_warn(chg->dev, "failed to unlock charger before OTG off: %d\n", ret);
+
+	restore_mode = chg->saved_mode & 0x1f;
+	if ((restore_mode & 0x0f) == 0 || (restore_mode & 0x0f) >= 0x08)
+		restore_mode = MAX77705_CHG_MASK | MAX77705_BUCK_MASK;
+
+	ret = regmap_update_bits(chg->regmap, MAX77705_CHG_REG_CNFG_00,
+				 0x1f, restore_mode);
+	if (ret)
+		dev_err(chg->dev, "failed to restore charger mode 0x%02x: %d\n",
+			restore_mode, ret);
+
+	chg->otg_enabled = false;
+
+	if (wait_discharge)
+		msleep(50);
+
+	return ret;
+}
+
+static irqreturn_t max77705_byp_irq(int irq, void *irq_drv_data)
+{
+	struct max77705_charger_data *chg = irq_drv_data;
+	unsigned int dtls = 0, byp_dtls;
+	bool tripped = false;
+
+	mutex_lock(&chg->lock);
+	if (!regmap_read(chg->regmap, MAX77705_CHG_REG_DETAILS_02, &dtls)) {
+		byp_dtls = (dtls & MAX77705_BYP_DTLS) >> MAX77705_BYP_DTLS_SHIFT;
+		if ((byp_dtls & BIT(0)) && chg->otg_enabled) {
+			dev_err(chg->dev,
+				"OTG VBUS overcurrent (BYP_DTLS=0x%02x), disabling boost\n",
+				byp_dtls);
+			max77705_otg_disable_locked(chg, false);
+			tripped = true;
+		}
+	}
+	mutex_unlock(&chg->lock);
+
+	if (tripped) {
+#if IS_ENABLED(CONFIG_REGULATOR)
+		if (chg->otg_rdev)
+			regulator_notifier_call_chain(chg->otg_rdev,
+						      REGULATOR_EVENT_OVER_CURRENT,
+						      NULL);
+#endif
+		power_supply_changed(chg->psy_chg);
+	}
+
+	return IRQ_HANDLED;
+}
+
 static irqreturn_t max77705_chgin_irq(int irq, void *irq_drv_data)
 {
 	struct max77705_charger_data *chg = irq_drv_data;
@@ -118,17 +215,27 @@ static void max77705_charger_disable(void *data)
 	struct max77705_charger_data *chg = data;
 	int rv;
 
+	mutex_lock(&chg->lock);
+	if (chg->otg_enabled)
+		max77705_otg_disable_locked(chg, false);
+	mutex_unlock(&chg->lock);
+
 	rv = regmap_field_write(chg->rfield[MAX77705_CHG_EN], MAX77705_CHG_DISABLE);
 	if (rv)
 		dev_err(chg->dev, "unable to disable the charger: %d\n", rv);
 }
 
-static int max77705_get_online(struct regmap *regmap, int *val)
+static int max77705_get_online(struct max77705_charger_data *chg, int *val)
 {
 	unsigned int data;
 	int ret;
 
-	ret = regmap_read(regmap, MAX77705_CHG_REG_INT_OK, &data);
+	if (chg->otg_enabled) {
+		*val = 0;
+		return 0;
+	}
+
+	ret = regmap_read(chg->regmap, MAX77705_CHG_REG_INT_OK, &data);
 	if (ret < 0)
 		return ret;
 
@@ -202,6 +309,11 @@ static int max77705_get_status(struct max77705_charger_data *chg, int *val)
 {
 	struct regmap *regmap = chg->regmap;
 	unsigned int reg_data, chg_en;
+
+	if (chg->otg_enabled) {
+		*val = POWER_SUPPLY_STATUS_DISCHARGING;
+		return 0;
+	}
 
 	regmap_field_read(chg->rfield[MAX77705_CHG_EN], &chg_en);
 	if (!chg_en) {
@@ -318,7 +430,7 @@ static int max77705_get_health(struct max77705_charger_data *chg, int *val)
 	struct regmap *regmap = chg->regmap;
 	int ret, is_online = 0;
 
-	ret = max77705_get_online(regmap, &is_online);
+	ret = max77705_get_online(chg, &is_online);
 	if (ret)
 		return ret;
 	if (is_online) {
@@ -393,11 +505,10 @@ static int max77705_chg_get_property(struct power_supply *psy,
 					union power_supply_propval *val)
 {
 	struct max77705_charger_data *chg = power_supply_get_drvdata(psy);
-	struct regmap *regmap = chg->regmap;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
-		return max77705_get_online(regmap, &val->intval);
+		return max77705_get_online(chg, &val->intval);
 	case POWER_SUPPLY_PROP_PRESENT:
 		return max77705_check_battery(chg, &val->intval);
 	case POWER_SUPPLY_PROP_STATUS:
@@ -596,6 +707,157 @@ err:
 
 }
 
+#if IS_ENABLED(CONFIG_REGULATOR)
+static int max77705_otg_vbus_enable(struct regulator_dev *rdev)
+{
+	struct max77705_charger_data *chg = rdev_get_drvdata(rdev);
+	unsigned int int_ok = 0, cnfg00 = 0, verify = 0;
+	int ret;
+
+	mutex_lock(&chg->lock);
+	if (chg->otg_enabled) {
+		mutex_unlock(&chg->lock);
+		return 0;
+	}
+
+	ret = regmap_read(chg->regmap, MAX77705_CHG_REG_INT_OK, &int_ok);
+	if (ret)
+		goto out_unlock;
+
+	if (int_ok & (MAX77705_CHGIN_OK | MAX77705_WCIN_OK)) {
+		dev_warn(chg->dev,
+			 "refusing OTG VBUS boost with external input active (INT_OK=0x%02x)\n",
+			 int_ok);
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+
+	ret = regmap_read(chg->regmap, MAX77705_CHG_REG_CNFG_00, &cnfg00);
+	if (ret)
+		goto out_unlock;
+
+	if ((cnfg00 & 0x0f) >= 0x08) {
+		dev_warn(chg->dev,
+			 "refusing OTG VBUS boost while another boost mode is active (CNFG_00=0x%02x)\n",
+			 cnfg00);
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+
+	ret = max77705_charger_unlock_locked(chg);
+	if (ret) {
+		dev_err(chg->dev, "failed to unlock charger protection for OTG: %d\n", ret);
+		goto out_unlock;
+	}
+
+	/* Re-verify external power input after protection unlock settle time. */
+	ret = regmap_read(chg->regmap, MAX77705_CHG_REG_INT_OK, &int_ok);
+	if (ret)
+		goto out_unlock;
+	if (int_ok & (MAX77705_CHGIN_OK | MAX77705_WCIN_OK)) {
+		dev_warn(chg->dev,
+			 "external input appeared during unlock (INT_OK=0x%02x), aborting OTG boost\n",
+			 int_ok);
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+
+	ret = regmap_field_write(chg->rfield[MAX77705_OTG_ILIM],
+				 MAX77705_OTG_ILIM_900);
+	if (ret)
+		goto out_unlock;
+
+	ret = regmap_field_write(chg->rfield[MAX77705_VBYPSET], 0);
+	if (ret)
+		goto out_unlock;
+
+	chg->saved_mode = cnfg00 & 0x1f;
+	/* Disable WDT while boosting; enable OTG+BOOST mode (0x0A). */
+	ret = regmap_update_bits(chg->regmap, MAX77705_CHG_REG_CNFG_00,
+				 0x1f, MAX77705_OTG_CTRL);
+	if (ret)
+		goto out_unlock;
+
+	ret = regmap_read(chg->regmap, MAX77705_CHG_REG_CNFG_00, &verify);
+	if (ret || (verify & 0x0f) != MAX77705_OTG_CTRL) {
+		dev_err(chg->dev,
+			"OTG VBUS mode readback failed (CNFG_00=0x%02x, ret=%d)\n",
+			verify, ret);
+		max77705_otg_disable_locked(chg, false);
+		ret = ret ? ret : -EIO;
+		goto out_unlock;
+	}
+
+	chg->otg_enabled = true;
+	if (chg->byp_irq > 0 && !chg->byp_irq_enabled) {
+		enable_irq(chg->byp_irq);
+		chg->byp_irq_enabled = true;
+	}
+
+	dev_info(chg->dev, "OTG VBUS boost enabled (CNFG_00=0x%02x, saved=0x%02x)\n",
+		 verify, chg->saved_mode);
+	mutex_unlock(&chg->lock);
+
+	power_supply_changed(chg->psy_chg);
+	return 0;
+
+out_unlock:
+	mutex_unlock(&chg->lock);
+	return ret;
+}
+
+static int max77705_otg_vbus_disable(struct regulator_dev *rdev)
+{
+	struct max77705_charger_data *chg = rdev_get_drvdata(rdev);
+	int ret = 0;
+
+	mutex_lock(&chg->lock);
+	if (chg->otg_enabled) {
+		ret = max77705_otg_disable_locked(chg, true);
+		dev_info(chg->dev, "OTG VBUS boost disabled (ret=%d)\n", ret);
+	}
+	mutex_unlock(&chg->lock);
+
+	power_supply_changed(chg->psy_chg);
+	return ret;
+}
+
+static int max77705_otg_vbus_is_enabled(struct regulator_dev *rdev)
+{
+	struct max77705_charger_data *chg = rdev_get_drvdata(rdev);
+	unsigned int val = 0;
+	int ret;
+
+	mutex_lock(&chg->lock);
+	if (!chg->otg_enabled) {
+		mutex_unlock(&chg->lock);
+		return 0;
+	}
+	ret = regmap_read(chg->regmap, MAX77705_CHG_REG_CNFG_00, &val);
+	mutex_unlock(&chg->lock);
+	if (ret)
+		return ret;
+
+	return (val & 0x0f) == MAX77705_OTG_CTRL;
+}
+
+static const struct regulator_ops max77705_otg_vbus_ops = {
+	.enable = max77705_otg_vbus_enable,
+	.disable = max77705_otg_vbus_disable,
+	.is_enabled = max77705_otg_vbus_is_enabled,
+};
+
+static const struct regulator_desc max77705_otg_vbus_desc = {
+	.name = "max77705-otg-vbus",
+	.of_match = of_match_ptr("otg-vbus"),
+	.owner = THIS_MODULE,
+	.type = REGULATOR_VOLTAGE,
+	.ops = &max77705_otg_vbus_ops,
+	.fixed_uV = 5000000,
+	.n_voltages = 1,
+};
+#endif
+
 static int max77705_charger_probe(struct i2c_client *i2c)
 {
 	struct power_supply_config pscfg = {};
@@ -612,6 +874,8 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 		return -ENOMEM;
 
 	chg->dev = dev;
+	chg->saved_mode = MAX77705_CHG_MASK | MAX77705_BUCK_MASK;
+	mutex_init(&chg->lock);
 	i2c_set_clientdata(i2c, chg);
 
 	chip_desc = devm_kmemdup(dev, &max77705_charger_irq_chip,
@@ -672,11 +936,50 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 	if (ret)
 		return ret;
 
+	chg->byp_irq = regmap_irq_get_virq(irq_data, MAX77705_BYP_I);
+	if (chg->byp_irq > 0) {
+		ret = devm_request_threaded_irq(dev, chg->byp_irq,
+						NULL, max77705_byp_irq,
+						IRQF_TRIGGER_NONE | IRQF_NO_AUTOEN,
+						"byp-irq", chg);
+		if (ret)
+			return ret;
+	}
+
 	ret = max77705_charger_enable(chg);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to enable charge\n");
 
+#if IS_ENABLED(CONFIG_REGULATOR)
+	{
+		struct regulator_config rcfg = {
+			.dev = dev,
+			.driver_data = chg,
+			.regmap = chg->regmap,
+		};
+
+		chg->otg_rdev = devm_regulator_register(dev, &max77705_otg_vbus_desc,
+							&rcfg);
+		if (IS_ERR(chg->otg_rdev))
+			return dev_err_probe(dev, PTR_ERR(chg->otg_rdev),
+					     "failed to register OTG VBUS regulator\n");
+	}
+#endif
+
 	return devm_add_action_or_reset(dev, max77705_charger_disable, chg);
+}
+
+static void max77705_charger_shutdown(struct i2c_client *i2c)
+{
+	struct max77705_charger_data *chg = i2c_get_clientdata(i2c);
+
+	if (!chg)
+		return;
+
+	mutex_lock(&chg->lock);
+	if (chg->otg_enabled)
+		max77705_otg_disable_locked(chg, false);
+	mutex_unlock(&chg->lock);
 }
 
 static const struct of_device_id max77705_charger_of_match[] = {
@@ -691,6 +994,7 @@ static struct i2c_driver max77705_charger_driver = {
 		.of_match_table = max77705_charger_of_match,
 	},
 	.probe = max77705_charger_probe,
+	.shutdown = max77705_charger_shutdown,
 };
 module_i2c_driver(max77705_charger_driver);
 
