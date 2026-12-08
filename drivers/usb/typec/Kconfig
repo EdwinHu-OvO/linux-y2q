@@ -104,9 +104,12 @@ config TYPEC_MAX77705
 	tristate "Maxim MAX77705 USB Type-C / MUIC controller driver"
 	depends on I2C
 	select REGMAP_I2C
+	select USB_ROLE_SWITCH
 	help
 	  Say Y or M here if your system has a Maxim MAX77705 companion PMIC
 	  with integrated USB Type-C / MUIC controller at I2C address 0x25.
+	  Supports Type-C DRP, USB role switching, SuperSpeed orientation
+	  switching, MUIC USB2 routing, and OTG VBUS regulator control.
 
 config TYPEC_WUSB3801
 	tristate "Willsemi WUSB3801 Type-C port controller driver"
