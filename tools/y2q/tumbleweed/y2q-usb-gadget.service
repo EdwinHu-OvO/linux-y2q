@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=Samsung y2q USB Composite Gadget (CDC ACM + CDC NCM)
+DefaultDependencies=no
+After=sys-kernel-config.mount
+Before=getty.target NetworkManager.service network-pre.target
+Wants=sys-kernel-config.mount
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/y2q-usb-gadget start
+ExecStart=/usr/local/sbin/y2q-usb-gadget watch-only
+ExecStop=/usr/local/sbin/y2q-usb-gadget stop
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target emergency.target

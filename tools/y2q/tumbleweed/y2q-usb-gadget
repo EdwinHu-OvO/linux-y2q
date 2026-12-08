@@ -1,0 +1,98 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Composite USB ConfigFS gadget (CDC ACM serial + CDC NCM Ethernet) for Samsung y2q.
+set -eu
+
+G=/sys/kernel/config/usb_gadget/y2q
+# Deterministic locally-administered MAC pair for stable NetworkManager/host matching.
+DEV_MAC="02:79:32:71:00:01"
+HOST_MAC="02:79:32:71:00:02"
+
+first_udc() {
+	for u in /sys/class/udc/*; do
+		[ -e "$u" ] || continue
+		basename "$u"
+		return 0
+	done
+	return 1
+}
+
+ensure_configfs() {
+	[ -d /sys/kernel/config/usb_gadget ] && return 0
+	mkdir -p /sys/kernel/config
+	mount -t configfs none /sys/kernel/config 2>/dev/null || true
+}
+
+unbind_udc() {
+	[ -w "$G/UDC" ] || return 0
+	if [ -n "$(cat "$G/UDC" 2>/dev/null || true)" ]; then
+		echo "" > "$G/UDC" 2>/dev/null || true
+	fi
+}
+
+setup_gadget() {
+	ensure_configfs
+	if [ ! -d "$G/functions/acm.usb0" ] || [ ! -d "$G/functions/ncm.usb0" ]; then
+		unbind_udc
+		mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409"
+		mkdir -p "$G/functions/acm.usb0" "$G/functions/ncm.usb0"
+
+		echo 0x1d6b > "$G/idVendor"
+		echo 0x0104 > "$G/idProduct"
+		echo 0x0300 > "$G/bcdUSB"
+		# IAD composite descriptor so Linux host binds both cdc_acm and cdc_ncm.
+		echo 0xEF > "$G/bDeviceClass"
+		echo 0x02 > "$G/bDeviceSubClass"
+		echo 0x01 > "$G/bDeviceProtocol"
+
+		echo y2q > "$G/strings/0x409/serialnumber"
+		echo Samsung > "$G/strings/0x409/manufacturer"
+		echo "y2q openSUSE Tumbleweed" > "$G/strings/0x409/product"
+		echo "CDC ACM + NCM" > "$G/configs/c.1/strings/0x409/configuration"
+		echo 250 > "$G/configs/c.1/MaxPower"
+
+		echo "$DEV_MAC" > "$G/functions/ncm.usb0/dev_addr"
+		echo "$HOST_MAC" > "$G/functions/ncm.usb0/host_addr"
+
+		[ -L "$G/configs/c.1/acm.usb0" ] || ln -s "$G/functions/acm.usb0" "$G/configs/c.1/acm.usb0"
+		[ -L "$G/configs/c.1/ncm.usb0" ] || ln -s "$G/functions/ncm.usb0" "$G/configs/c.1/ncm.usb0"
+	fi
+}
+
+bind_udc() {
+	udc="$(first_udc || true)"
+	[ -n "$udc" ] || return 0
+	cur="$(cat "$G/UDC" 2>/dev/null || true)"
+	if [ -z "$cur" ]; then
+		echo "$udc" > "$G/UDC" 2>/dev/null || return 0
+		logger -t y2q-usb-gadget "bound composite ACM+NCM gadget to $udc" || true
+	fi
+}
+
+case "${1:-start}" in
+	start)
+		setup_gadget
+		bind_udc
+		;;
+	watch)
+		setup_gadget
+		bind_udc
+		while :; do
+			bind_udc
+			sleep 2
+		done
+		;;
+	watch-only)
+		while :; do
+			bind_udc
+			sleep 2
+		done
+		;;
+	stop)
+		unbind_udc
+		;;
+	*)
+		echo "Usage: $0 {start|watch|watch-only|stop}" >&2
+		exit 2
+		;;
+esac
