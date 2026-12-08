@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/usb/maxim,max77705-usbc.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Maxim MAX77705 USB Type-C and MUIC controller
+
+maintainers:
+  - Samsung y2q mainline adaptation <y2q@localhost>
+
+description: |
+  The MAX77705 companion PMIC integrates a USB Type-C / PD / MUIC controller
+  block accessible on a dedicated I2C address (0x25).
+
+properties:
+  compatible:
+    const: maxim,max77705-usbc
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        usbc@25 {
+            compatible = "maxim,max77705-usbc";
+            reg = <0x25>;
+            interrupt-parent = <&max77705>;
+            interrupts = <3>;
+        };
+    };
