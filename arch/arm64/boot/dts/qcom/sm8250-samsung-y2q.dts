@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /dts-v1/;
 
+#include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 #include "sm8250.dtsi"
@@ -31,11 +32,10 @@
 		#size-cells = <2>;
 		ranges;
 
-		/* Current y2q GOP, verified on the running EFI framebuffer:
-		 * base 0x9c000000, 1440x3200, stride 5760, ARGB8888.
-		 * Keep this mode in sync with GOP until native panel support.
-		 * The DT device lets simplefb own the inherited scanout's
-		 * power resources; an EFI-only fb has no such consumers.
+		/* Bootloader/UEFI GOP scanout for early boot before drm/msm
+		 * binds and takes over MDSS + DSI0 + S6E3HAB via aperture
+		 * removal. Holds MDSS_GDSC, DSI and S2DOS05 panel rails until
+		 * native DRM handoff.
 		 */
 		framebuffer@9c000000 {
 			compatible = "simple-framebuffer";
@@ -47,9 +47,75 @@
 			display = <&mdss>;
 			clocks = <&gcc GCC_DISP_HF_AXI_CLK>;
 			power-domains = <&dispcc MDSS_GDSC>;
-			/* DSI controller/PHY rails are shared with UFS/USB. */
 			vdda-dsi-supply = <&vreg_l9a_1p2>;
 			vdda-phy-supply = <&vreg_l5a_0p88>;
+			vdd3-supply = <&s2dos05_ldo1>;
+			vddr-supply = <&s2dos05_buck>;
+			vci-supply = <&s2dos05_ldo4>;
+		};
+	};
+
+	/* Samsung S2DOS05 display/touch PMIC on bit-banged I2C (TLMM 62/63). */
+	i2c-21 {
+		compatible = "i2c-gpio";
+		sda-gpios = <&tlmm 62 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&tlmm 63 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <2>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&s2dos05_i2c_sda_default &s2dos05_i2c_scl_default>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		pmic@60 {
+			compatible = "samsung,s2dos05";
+			reg = <0x60>;
+
+			regulators {
+				s2dos05_ldo1: ldo1 {
+					regulator-name = "s2dos05-ldo1";
+					regulator-min-microvolt = <1800000>;
+					regulator-max-microvolt = <1800000>;
+					regulator-active-discharge = <1>;
+					regulator-enable-ramp-delay = <12000>;
+					regulator-boot-on;
+				};
+
+				s2dos05_ldo2: ldo2 {
+					regulator-name = "s2dos05-ldo2";
+					regulator-min-microvolt = <1800000>;
+					regulator-max-microvolt = <1800000>;
+					regulator-active-discharge = <1>;
+					regulator-enable-ramp-delay = <12000>;
+					regulator-boot-on;
+				};
+
+				s2dos05_ldo3: ldo3 {
+					regulator-name = "s2dos05-ldo3";
+					regulator-min-microvolt = <3000000>;
+					regulator-max-microvolt = <3000000>;
+					regulator-active-discharge = <1>;
+					regulator-enable-ramp-delay = <12000>;
+					regulator-boot-on;
+				};
+
+				s2dos05_ldo4: ldo4 {
+					regulator-name = "s2dos05-ldo4";
+					regulator-min-microvolt = <3000000>;
+					regulator-max-microvolt = <3000000>;
+					regulator-active-discharge = <1>;
+					regulator-enable-ramp-delay = <12000>;
+					regulator-boot-on;
+				};
+
+				s2dos05_buck: buck {
+					regulator-name = "s2dos05-buck1";
+					regulator-min-microvolt = <1800000>;
+					regulator-max-microvolt = <1800000>;
+					regulator-active-discharge = <1>;
+					regulator-enable-ramp-delay = <12000>;
+					regulator-boot-on;
+				};
+			};
 		};
 	};
 
@@ -307,6 +373,34 @@
 	 */
 	gpio-reserved-ranges = <20 4>, <42 2>;
 
+	s2dos05_i2c_sda_default: s2dos05-i2c-sda-default-state {
+		pins = "gpio62";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	s2dos05_i2c_scl_default: s2dos05-i2c-scl-default-state {
+		pins = "gpio63";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	sde_te_active: sde-te-active-state {
+		pins = "gpio66";
+		function = "mdp_vsync";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	sde_dsi_active: sde-dsi-active-state {
+		pins = "gpio82";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
 	ufs_reset_n: ufs-reset-n-state {
 		pins = "ufs_reset";
 		bias-pull-down;
@@ -358,16 +452,42 @@
 	remote-endpoint = <&max77705_usbc_ss_in>;
 };
 
-/* Register MDSS_GDSC and its MMCX parent without registering/reparenting
- * firmware-owned display clocks. The framebuffer keeps the domain active.
- * IDs are the complete qcom,dispcc-sm8250.h clock namespace (0..57).
- */
 &dispcc {
-	protected-clocks = <0 1 2 3 4 5 6 7 8 9
-			    10 11 12 13 14 15 16 17 18 19
-			    20 21 22 23 24 25 26 27 28 29
-			    30 31 32 33 34 35 36 37 38 39
-			    40 41 42 43 44 45 46 47 48 49
-			    50 51 52 53 54 55 56 57>;
+	status = "okay";
+};
+
+&mdss {
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	vdda-supply = <&vreg_l9a_1p2>;
+	status = "okay";
+
+	panel@0 {
+		compatible = "samsung,s6e3hab-amb677ty01";
+		reg = <0>;
+		vdd3-supply = <&s2dos05_ldo1>;
+		vddr-supply = <&s2dos05_buck>;
+		vci-supply = <&s2dos05_ldo4>;
+		reset-gpios = <&tlmm 82 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&sde_dsi_active &sde_te_active>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	data-lanes = <0 1 2 3>;
+	remote-endpoint = <&panel_in>;
+};
+
+&mdss_dsi0_phy {
+	vdds-supply = <&vreg_l5a_0p88>;
 	status = "okay";
 };
