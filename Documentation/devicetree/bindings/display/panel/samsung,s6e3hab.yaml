@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/panel/samsung,s6e3hab.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung S6E3HAB AMOLED DSI command mode panel
+
+description:
+  The Samsung S6E3HAB (AMB677TY01) is a 6.7-inch 1440x3200 AMOLED MIPI DSI
+  command mode display panel with VESA DSC 1.1 support, supporting both native
+  1440x3200@60Hz and scaled 1080x2400@120Hz operating modes.
+
+maintainers:
+  - y2q mainline contributors <devicetree@vger.kernel.org>
+
+allOf:
+  - $ref: panel-common.yaml#
+
+properties:
+  compatible:
+    const: samsung,s6e3hab-amb677ty01
+
+  reg:
+    maxItems: 1
+
+  vdd3-supply:
+    description: 1.8V digital logic supply (VDD3)
+
+  vddr-supply:
+    description: 1.8V RAM / interface supply (VDDR)
+
+  vci-supply:
+    description: 3.0V analog supply (VCI)
+
+required:
+  - compatible
+  - reg
+  - reset-gpios
+  - vdd3-supply
+  - vddr-supply
+  - vci-supply
+  - port
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    dsi {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        panel@0 {
+            compatible = "samsung,s6e3hab-amb677ty01";
+            reg = <0>;
+            vdd3-supply = <&s2dos05_ldo1>;
+            vddr-supply = <&s2dos05_buck>;
+            vci-supply = <&s2dos05_ldo4>;
+            reset-gpios = <&tlmm 82 GPIO_ACTIVE_LOW>;
+            pinctrl-0 = <&sde_dsi_active &sde_te_active>;
+            pinctrl-names = "default";
+
+            port {
+                panel_in: endpoint {
+                    remote-endpoint = <&mdss_dsi0_out>;
+                };
+            };
+        };
+    };
+
+...
