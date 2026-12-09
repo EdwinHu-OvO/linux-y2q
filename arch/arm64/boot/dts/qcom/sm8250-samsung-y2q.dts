@@ -530,3 +530,18 @@
 	vdds-supply = <&vreg_l5a_0p88>;
 	status = "okay";
 };
+
+&gmu {
+	status = "okay";
+};
+
+&gpu {
+	status = "okay";
+};
+
+/* Samsung SM8250 TrustZone requires a Samsung-signed a650_zap image;
+ * memory-region inherits y2q's gpu_mem@9031a000 (8 KiB) from reserved-memory.
+ */
+&gpu_zap_shader {
+	firmware-name = "qcom/sm8250/Samsung/y2q/a650_zap.mbn";
+};
