@@ -169,6 +169,7 @@ struct msm_dsi_host {
 	unsigned int dsc_slice_per_pkt;
 
 	/* connected device info */
+	struct mipi_dsi_device *dsi_dev;
 	unsigned int channel;
 	unsigned int lanes;
 	enum mipi_dsi_pixel_format format;
@@ -650,14 +651,36 @@ static unsigned long dsi_get_pclk_rate(const struct drm_display_mode *mode,
 	return pclk_rate;
 }
 
+static const struct drm_dsc_config *
+dsi_host_get_mode_dsc(struct msm_dsi_host *msm_host,
+		      const struct drm_display_mode *mode,
+		      struct drm_dsc_config *tmp_dsc)
+{
+	struct mipi_dsi_device *dsi = msm_host->dsi_dev;
+
+	if (dsi && dsi->get_dsc_config && mode) {
+		memset(tmp_dsc, 0, sizeof(*tmp_dsc));
+		if (!dsi->get_dsc_config(dsi, mode, tmp_dsc))
+			return tmp_dsc;
+		return NULL;
+	}
+
+	return msm_host->dsc;
+}
+
 unsigned long dsi_byte_clk_get_rate(struct mipi_dsi_host *host, bool is_bonded_dsi,
 				    const struct drm_display_mode *mode)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	struct drm_dsc_config mode_dsc;
+	const struct drm_dsc_config *dsc;
 	u8 lanes = msm_host->lanes;
 	u32 bpp = mipi_dsi_pixel_format_to_bpp(msm_host->format);
-	unsigned long pclk_rate = dsi_get_pclk_rate(mode, msm_host->dsc, is_bonded_dsi);
+	unsigned long pclk_rate;
 	unsigned long pclk_bpp;
+
+	dsc = dsi_host_get_mode_dsc(msm_host, mode, &mode_dsc);
+	pclk_rate = dsi_get_pclk_rate(mode, dsc, is_bonded_dsi);
 
 	if (lanes == 0) {
 		pr_err("%s: forcing mdss_dsi lanes to 1\n", __func__);
@@ -1720,6 +1743,7 @@ static int dsi_host_attach(struct mipi_dsi_host *host,
 	if (dsi->lanes > msm_host->num_data_lanes)
 		return -EINVAL;
 
+	msm_host->dsi_dev = dsi;
 	msm_host->channel = dsi->channel;
 	msm_host->lanes = dsi->lanes;
 	msm_host->format = dsi->format;
@@ -1737,6 +1761,7 @@ static int dsi_host_attach(struct mipi_dsi_host *host,
 					      MSM_DSI_6G_VER_MINOR_V2_1_0)) {
 			DRM_DEV_ERROR(&msm_host->pdev->dev,
 				      "RGB101010 not supported on this DSI controller\n");
+			msm_host->dsi_dev = NULL;
 			return -EINVAL;
 		}
 
@@ -1753,8 +1778,10 @@ static int dsi_host_attach(struct mipi_dsi_host *host,
 	}
 
 	ret = dsi_dev_attach(msm_host->pdev);
-	if (ret)
+	if (ret) {
+		msm_host->dsi_dev = NULL;
 		return ret;
+	}
 
 	DBG("id=%d", msm_host->id);
 
@@ -1767,6 +1794,7 @@ static int dsi_host_detach(struct mipi_dsi_host *host,
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
 	dsi_dev_detach(msm_host->pdev);
+	msm_host->dsi_dev = NULL;
 
 	DBG("id=%d", msm_host->id);
 
@@ -2598,6 +2626,24 @@ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 		return -ENOMEM;
 	}
 
+	if (msm_host->dsc && msm_host->dsi_dev && msm_host->dsi_dev->get_dsc_config) {
+		struct drm_dsc_config mode_dsc = { };
+		int ret;
+
+		ret = msm_host->dsi_dev->get_dsc_config(msm_host->dsi_dev, mode,
+							&mode_dsc);
+		if (ret) {
+			pr_err("%s: failed to get DSC config for mode " DRM_MODE_FMT ": %d\n",
+			       __func__, DRM_MODE_ARG(mode), ret);
+			return ret;
+		}
+		*msm_host->dsc = mode_dsc;
+		if (msm_host->mode_flags & MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT)
+			msm_host->dsc_slice_per_pkt = msm_host->dsc->slice_count;
+		else
+			msm_host->dsc_slice_per_pkt = 1;
+	}
+
 	return 0;
 }
 
@@ -2605,11 +2651,13 @@ enum drm_mode_status msm_dsi_host_check_dsc(struct mipi_dsi_host *host,
 					    const struct drm_display_mode *mode)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
-	struct drm_dsc_config *dsc = msm_host->dsc;
+	struct drm_dsc_config mode_dsc;
+	const struct drm_dsc_config *dsc;
 	int pic_width = mode->hdisplay;
 	int pic_height = mode->vdisplay;
 
-	if (!msm_host->dsc)
+	dsc = dsi_host_get_mode_dsc(msm_host, mode, &mode_dsc);
+	if (!dsc)
 		return MODE_OK;
 
 	if (pic_width % dsc->slice_width) {

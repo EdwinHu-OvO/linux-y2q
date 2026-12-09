@@ -14,6 +14,8 @@
 
 struct mipi_dsi_host;
 struct mipi_dsi_device;
+struct drm_display_mode;
+struct drm_dsc_config;
 struct drm_dsc_picture_parameter_set;
 
 /* request ACK from peripheral */
@@ -183,6 +185,8 @@ struct mipi_dsi_device_info {
  * be set to the real limits of the hardware, zero is only accepted for
  * legacy drivers
  * @dsc: panel/bridge DSC pps payload to be sent
+ * @get_dsc_config: optional callback to fill per-mode DSC configuration for
+ * panels/bridges supporting multiple DSC geometries across modes
  */
 struct mipi_dsi_device {
 	struct mipi_dsi_host *host;
@@ -197,6 +201,9 @@ struct mipi_dsi_device {
 	unsigned long hs_rate;
 	unsigned long lp_rate;
 	struct drm_dsc_config *dsc;
+	int (*get_dsc_config)(struct mipi_dsi_device *dsi,
+			      const struct drm_display_mode *mode,
+			      struct drm_dsc_config *dsc);
 };
 
 /**
