@@ -154,6 +154,18 @@
 		regulator-max-microvolt = <3700000>;
 		regulator-always-on;
 	};
+
+	wlan_en: regulator-wlan-en {
+		compatible = "regulator-fixed";
+		regulator-name = "wlan-en";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&tlmm 90 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <200000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&wlan_en_default_state>;
+	};
 };
 
 #include "sm8250-samsung-y2q-reserved-memory.dtsi"
@@ -407,6 +419,33 @@
 		drive-strength = <8>;
 		output-high;
 	};
+
+	wlan_en_default_state: wlan-en-default-state {
+		pins = "gpio90";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&pcie0 {
+	vdda-supply = <&vreg_l5a_0p88>;
+	vddpe-3v3-supply = <&wlan_en>;
+	status = "okay";
+};
+
+&pcie0_default_state {
+	/delete-node/ wake-pins;
+};
+
+&pcieport0 {
+	/delete-property/ wake-gpios;
+};
+
+&pcie0_phy {
+	vdda-phy-supply = <&vreg_l5a_0p88>;
+	vdda-pll-supply = <&vreg_l9a_1p2>;
+	status = "okay";
 };
 
 &usb_1 {
