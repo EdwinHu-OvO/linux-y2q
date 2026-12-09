@@ -2190,6 +2190,14 @@ static int gpi_probe(struct platform_device *pdev)
 	}
 
 	ee_offset = (uintptr_t)device_get_match_data(gpi_dev->dev);
+	/*
+	 * On SM8250 (Kona), the GSI EE register window shifts down by 0x1000
+	 * per missing GPII relative to 16 (QUP0: 15 GPIIs -> 0x1000,
+	 * QUP1/QUP2: 10 GPIIs -> 0x6000).
+	 */
+	if (of_device_is_compatible(gpi_dev->dev->of_node, "qcom,sm8250-gpi-dma") &&
+	    gpi_dev->max_gpii < 16)
+		ee_offset = (16 - gpi_dev->max_gpii) * 0x1000;
 	gpi_dev->ee_base = gpi_dev->ee_base - ee_offset;
 
 	gpi_dev->ev_factor = EV_FACTOR;
