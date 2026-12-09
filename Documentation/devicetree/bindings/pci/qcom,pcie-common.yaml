@@ -92,6 +92,9 @@ properties:
     maxItems: 1
     deprecated: true
 
+  vdda-supply:
+    description: PCIe controller analog power supply
+
   vddpe-3v3-supply:
     description: PCIe endpoint power supply
 
