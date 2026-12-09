@@ -327,6 +327,23 @@
 	};
 };
 
+/* Samsung LSI Y79A (S6SY791) touchscreen on QUP0 SE5 I2C (TLMM 12/13, IRQ 15). */
+&i2c5 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	touchscreen@48 {
+		compatible = "samsung,s6sy791";
+		reg = <0x48>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <15 IRQ_TYPE_LEVEL_LOW>;
+		vdd-supply = <&s2dos05_ldo2>;
+		avdd-supply = <&s2dos05_ldo3>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&ts_int_default>;
+	};
+};
+
 &pm8150l_gpios {
 	max77705_int_default: max77705-int-default-state {
 		pins = "gpio11";
@@ -410,6 +427,13 @@
 		pins = "gpio82";
 		function = "gpio";
 		drive-strength = <8>;
+		bias-disable;
+	};
+
+	ts_int_default: ts-int-default-state {
+		pins = "gpio15";
+		function = "gpio";
+		input-enable;
 		bias-disable;
 	};
 
