@@ -1,0 +1,7 @@
+{
+  "uuid": "y2q-osk-fit@y2q.local",
+  "name": "y2q Landscape OSK Fit",
+  "description": "Prevents GNOME Shell OSK bottom-row clipping on 20:9 landscape screens by measuring true minimum height and tracking actual keyboardBox height.",
+  "shell-version": ["50", "51", "52"],
+  "version": 1
+}

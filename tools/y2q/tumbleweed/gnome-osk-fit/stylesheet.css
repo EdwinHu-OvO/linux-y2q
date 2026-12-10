@@ -1,0 +1,23 @@
+/* Compact OSK spacing so all 4 rows + suggestions fit comfortably on 20:9 landscape */
+#keyboard .word-suggestions {
+  min-height: 24px;
+  padding: 4px 12px;
+  spacing: 8px;
+}
+
+#keyboard .word-suggestions StButton {
+  padding: 2px 14px;
+}
+
+#keyboard .key-container {
+  padding: 4px 6px;
+  spacing: 4px;
+}
+
+#keyboard .keyboard-key {
+  font-size: 1.25em;
+}
+
+#keyboard .keyboard-key StIcon {
+  icon-size: 1.35em;
+}
