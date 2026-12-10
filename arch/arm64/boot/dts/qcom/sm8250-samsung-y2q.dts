@@ -457,6 +457,19 @@
 	};
 };
 
+/* QCE/BAM is TZ-managed on Samsung y2q (and ARM64 CE crypto is faster);
+ * keeping it disabled allows mc_virt and aggre2_noc interconnects to complete
+ * icc_sync_state so DDR/LLCC scale dynamically via icc-bwmon instead of
+ * remaining pinned at boot peak votes.
+ */
+&cryptobam {
+	status = "disabled";
+};
+
+&crypto {
+	status = "disabled";
+};
+
 &pon {
 	mode-bootloader = <0x2>;
 	mode-recovery = <0x1>;
