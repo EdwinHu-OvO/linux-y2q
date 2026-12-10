@@ -1,0 +1,14 @@
+[Unit]
+Description=Samsung y2q SM8250 CPU/GPU Power Profiles Daemon (UPower PowerProfiles D-Bus)
+After=dbus.service systemd-udevd.service
+Before=display-manager.service
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.UPower.PowerProfiles
+ExecStart=/usr/local/bin/y2q-powerd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""
+y2q-powerd: Native Power Profiles daemon for Samsung Galaxy S20+ (y2q / SM8250).
+
+Exposes the standard org.freedesktop.UPower.PowerProfiles (and legacy
+net.hadess.PowerProfiles) system D-Bus interface so GNOME 51 Quick Settings and
+GNOME Settings natively switch between Power Saver / Balanced / Performance,
+while directly tuning SM8250 1+3+4 EAS/schedutil/uclamp, cpuidle TEO, and
+Adreno 650 GPU devfreq + runtime PM.
+"""
+
+import glob
+import logging
+import os
+import signal
+import sys
+from pathlib import Path
+
+from gi.repository import Gio, GLib
+
+LOG = logging.getLogger("y2q-powerd")
+
+STATE_DIR = Path("/var/lib/y2q-powerd")
+STATE_FILE = STATE_DIR / "profile"
+
+UPOWER_BUS = "org.freedesktop.UPower.PowerProfiles"
+UPOWER_PATH = "/org/freedesktop/UPower/PowerProfiles"
+LEGACY_BUS = "net.hadess.PowerProfiles"
+LEGACY_PATH = "/net/hadess/PowerProfiles"
+
+VERSION = "0.23-y2q"
+PROFILE_ORDER = ("power-saver", "balanced", "performance")
+
+# Per-profile SM8250 CPU (1+3+4) + Adreno 650 GPU + cgroup uclamp parameters.
+# Frequencies are in kHz for cpufreq and Hz for devfreq; snapped at runtime to
+# the nearest hardware OPP advertised by the kernel.
+PROFILES = {
+    "power-saver": {
+        "sched_energy_aware": 1,
+        "sched_util_clamp_min": 0,
+        "sched_util_clamp_max": 700,
+        "cpuidle_governor": "teo",
+        "cpu": {
+            "policy0": {"gov": "schedutil", "min": 300000, "max": 1516800, "rate_us": 2000},
+            "policy4": {"gov": "schedutil", "min": 710400, "max": 1766400, "rate_us": 2000},
+            "policy7": {"gov": "schedutil", "min": 844800, "max": 1862400, "rate_us": 2000},
+        },
+        "gpu": {
+            "gov": "simple_ondemand",
+            "min": 305000000,
+            "max": 441600000,
+            "polling_ms": 40,
+            "upthreshold": 60,
+            "downdifferential": 15,
+            "autosuspend_ms": 35,
+        },
+        "cgroups": {
+            "org.gnome.Shell@user.service": {"min": "10", "max": "65"},
+            "pipewire.service": {"min": "10", "max": "max"},
+            "wireplumber.service": {"min": "5", "max": "max"},
+            "background.slice": {"min": "0", "max": "22"},
+        },
+    },
+    "balanced": {
+        "sched_energy_aware": 1,
+        "sched_util_clamp_min": 0,
+        "sched_util_clamp_max": 1024,
+        "cpuidle_governor": "teo",
+        "cpu": {
+            "policy0": {"gov": "schedutil", "min": 300000, "max": 1804800, "rate_us": 500},
+            "policy4": {"gov": "schedutil", "min": 710400, "max": 2419200, "rate_us": 500},
+            "policy7": {"gov": "schedutil", "min": 844800, "max": 2841600, "rate_us": 500},
+        },
+        "gpu": {
+            "gov": "simple_ondemand",
+            "min": 305000000,
+            "max": 587000000,
+            "polling_ms": 16,
+            "upthreshold": 30,
+            "downdifferential": 12,
+            "autosuspend_ms": 66,
+        },
+        "cgroups": {
+            "org.gnome.Shell@user.service": {"min": "24", "max": "max"},
+            "pipewire.service": {"min": "15", "max": "max"},
+            "wireplumber.service": {"min": "8", "max": "max"},
+            "background.slice": {"min": "0", "max": "26"},
+        },
+    },
+    "performance": {
+        "sched_energy_aware": 0,
+        "sched_util_clamp_min": 128,
+        "sched_util_clamp_max": 1024,
+        "cpuidle_governor": "teo",
+        "cpu": {
+            "policy0": {"gov": "schedutil", "min": 883200, "max": 1804800, "rate_us": 250},
+            "policy4": {"gov": "schedutil", "min": 1171200, "max": 2419200, "rate_us": 250},
+            "policy7": {"gov": "schedutil", "min": 1305600, "max": 2841600, "rate_us": 250},
+        },
+        "gpu": {
+            "gov": "simple_ondemand",
+            "min": 441600000,
+            "max": 587000000,
+            "polling_ms": 12,
+            "upthreshold": 22,
+            "downdifferential": 10,
+            "autosuspend_ms": 180,
+        },
+        "cgroups": {
+            "org.gnome.Shell@user.service": {"min": "38", "max": "max"},
+            "pipewire.service": {"min": "20", "max": "max"},
+            "wireplumber.service": {"min": "10", "max": "max"},
+            "background.slice": {"min": "0", "max": "50"},
+        },
+    },
+}
+
+IFACE_XML_TEMPLATE = """
+<node>
+  <interface name="{iface}">
+    <method name="HoldProfile">
+      <arg name="profile" type="s" direction="in"/>
+      <arg name="reason" type="s" direction="in"/>
+      <arg name="application_id" type="s" direction="in"/>
+      <arg name="cookie" type="u" direction="out"/>
+    </method>
+    <method name="ReleaseProfile">
+      <arg name="cookie" type="u" direction="in"/>
+    </method>
+    <signal name="ProfileReleased">
+      <arg name="cookie" type="u"/>
+    </signal>
+    <property name="ActiveProfile" type="s" access="readwrite"/>
+    <property name="PerformanceInhibited" type="s" access="read"/>
+    <property name="PerformanceDegraded" type="s" access="read"/>
+    <property name="Profiles" type="aa{{sv}}" access="read"/>
+    <property name="Actions" type="as" access="read"/>
+    <property name="ActiveProfileHolds" type="aa{{sv}}" access="read"/>
+    <property name="Version" type="s" access="read"/>
+  </interface>
+</node>
+"""
+
+
+def write_sysfs(path: str, value) -> bool:
+    p = Path(path)
+    if not p.exists():
+        return False
+    try:
+        text = str(value)
+        p.write_text(text + "\n", encoding="utf-8")
+        return True
+    except OSError as exc:
+        LOG.debug("write_sysfs(%s, %s) failed: %s", path, value, exc)
+        return False
+
+
+def read_sysfs(path: str, default: str = "") -> str:
+    p = Path(path)
+    try:
+        return p.read_text(encoding="utf-8").strip()
+    except OSError:
+        return default
+
+
+def snap_freq(target: int, avail_path: str) -> int:
+    raw = read_sysfs(avail_path)
+    if not raw:
+        return target
+    try:
+        freqs = sorted(int(x) for x in raw.split() if x.isdigit())
+    except ValueError:
+        return target
+    if not freqs:
+        return target
+    return min(freqs, key=lambda f: abs(f - target))
+
+
+def set_minmax_safe(min_path: str, max_path: str, target_min: int, target_max: int) -> None:
+    cur_max_s = read_sysfs(max_path)
+    try:
+        cur_max = int(cur_max_s)
+    except ValueError:
+        cur_max = target_max
+    if target_min > cur_max:
+        write_sysfs(max_path, target_max)
+        write_sysfs(min_path, target_min)
+    else:
+        write_sysfs(min_path, target_min)
+        write_sysfs(max_path, target_max)
+
+
+def ensure_cgroup_cpu_controller() -> None:
+    """Propagate cgroup v2 +cpu controller down to user session/background slices."""
+    for base in (
+        "/sys/fs/cgroup",
+        "/sys/fs/cgroup/user.slice",
+        *glob.glob("/sys/fs/cgroup/user.slice/user-*.slice"),
+        *glob.glob("/sys/fs/cgroup/user.slice/user-*.slice/user@*.service"),
+        *glob.glob("/sys/fs/cgroup/user.slice/user-*.slice/user@*.service/session.slice"),
+    ):
+        ctrl = read_sysfs(f"{base}/cgroup.controllers").split()
+        sub = read_sysfs(f"{base}/cgroup.subtree_control").split()
+        if "cpu" in ctrl and "cpu" not in sub:
+            write_sysfs(f"{base}/cgroup.subtree_control", "+cpu")
+
+
+def apply_cgroups(cfg_cgroups: dict) -> None:
+    ensure_cgroup_cpu_controller()
+    for unit_name, limits in cfg_cgroups.items():
+        patterns = [
+            f"/sys/fs/cgroup/user.slice/user-*.slice/user@*.service/session.slice/{unit_name}",
+            f"/sys/fs/cgroup/user.slice/user-*.slice/user@*.service/{unit_name}",
+        ]
+        for pat in patterns:
+            for cg in glob.glob(pat):
+                umin = Path(cg) / "cpu.uclamp.min"
+                umax = Path(cg) / "cpu.uclamp.max"
+                if umin.exists() and umax.exists():
+                    # Write max first if raising, min first if lowering, safely
+                    if limits["max"] == "max":
+                        write_sysfs(str(umax), "max")
+                        write_sysfs(str(umin), limits["min"])
+                    else:
+                        write_sysfs(str(umin), limits["min"])
+                        write_sysfs(str(umax), limits["max"])
+
+
+def apply_gpu_profile(gcfg: dict) -> bool:
+    gbase = "/sys/class/devfreq/3d00000.gpu"
+    if not Path(gbase).is_dir():
+        return False
+    write_sysfs(f"{gbase}/governor", gcfg["gov"])
+    gavail = f"{gbase}/available_frequencies"
+    gmin = snap_freq(gcfg["min"], gavail)
+    gmax = snap_freq(gcfg["max"], gavail)
+    set_minmax_safe(f"{gbase}/min_freq", f"{gbase}/max_freq", gmin, gmax)
+    write_sysfs(f"{gbase}/polling_interval", gcfg["polling_ms"])
+
+    dri_ok = write_sysfs("/sys/kernel/debug/dri/0/devfreq/upthreshold", gcfg["upthreshold"])
+    write_sysfs("/sys/kernel/debug/dri/0/devfreq/downdifferential", gcfg["downdifferential"])
+    write_sysfs(
+        "/sys/devices/platform/soc@0/3d00000.gpu/power/autosuspend_delay_ms",
+        gcfg["autosuspend_ms"],
+    )
+    return dri_ok
+
+
+def apply_hardware_profile(name: str) -> bool:
+    cfg = PROFILES[name]
+    LOG.info("Applying profile '%s'", name)
+
+    # 1. Global scheduler / EAS / uclamp / cpuidle
+    write_sysfs("/proc/sys/kernel/sched_energy_aware", cfg["sched_energy_aware"])
+    # Ensure max >= min across transitions
+    if cfg["sched_util_clamp_max"] >= 1024:
+        write_sysfs("/proc/sys/kernel/sched_util_clamp_max", cfg["sched_util_clamp_max"])
+        write_sysfs("/proc/sys/kernel/sched_util_clamp_min", cfg["sched_util_clamp_min"])
+    else:
+        write_sysfs("/proc/sys/kernel/sched_util_clamp_min", cfg["sched_util_clamp_min"])
+        write_sysfs("/proc/sys/kernel/sched_util_clamp_max", cfg["sched_util_clamp_max"])
+
+    avail_idle = read_sysfs("/sys/devices/system/cpu/cpuidle/available_governors").split()
+    if cfg["cpuidle_governor"] in avail_idle:
+        write_sysfs("/sys/devices/system/cpu/cpuidle/current_governor", cfg["cpuidle_governor"])
+
+    # 2. Per-cluster SM8250 CPUFreq (1+3+4)
+    for pol, pcfg in cfg["cpu"].items():
+        base = f"/sys/devices/system/cpu/cpufreq/{pol}"
+        if not Path(base).is_dir():
+            continue
+        write_sysfs(f"{base}/scaling_governor", pcfg["gov"])
+        avail = f"{base}/scaling_available_frequencies"
+        fmin = snap_freq(pcfg["min"], avail)
+        fmax = snap_freq(pcfg["max"], avail)
+        set_minmax_safe(f"{base}/scaling_min_freq", f"{base}/scaling_max_freq", fmin, fmax)
+        write_sysfs(f"{base}/schedutil/rate_limit_us", pcfg["rate_us"])
+
+    # 3. Adreno 650 GPU devfreq + msm tuning + GMU runtime PM autosuspend
+    gpu_ready = apply_gpu_profile(cfg["gpu"])
+
+    # 4. Interactive / background cgroup uclamp hints
+    apply_cgroups(cfg["cgroups"])
+    return gpu_ready
+
+
+def detect_thermal_degraded() -> str:
+    for idx, threshold in ((0, 5), (1, 5), (2, 5), (3, 2)):
+        val = read_sysfs(f"/sys/class/thermal/cooling_device{idx}/cur_state")
+        if val.isdigit() and int(val) >= threshold:
+            return "high-operating-temperature"
+    return ""
+
+
+class PowerProfilesDaemon:
+    def __init__(self) -> None:
+        self.conn = None
+        self.base_profile = self._load_saved_profile()
+        self.active_profile = self.base_profile
+        self.gpu_synced_profile = ""
+        self.degraded = detect_thermal_degraded()
+        self.holds: dict[int, dict] = {}
+        self.next_cookie = 1
+        self.reg_ids: list[int] = []
+        self.owner_ids: list[int] = []
+        self.name_watch_sub = 0
+
+    def _load_saved_profile(self) -> str:
+        try:
+            saved = STATE_FILE.read_text(encoding="utf-8").strip()
+            if saved in PROFILES:
+                return saved
+        except OSError:
+            pass
+        return "balanced"
+
+    def _save_profile(self, name: str) -> None:
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            STATE_FILE.write_text(name + "\n", encoding="utf-8")
+        except OSError as exc:
+            LOG.warning("Failed to save profile to %s: %s", STATE_FILE, exc)
+
+    def _effective_profile(self) -> str:
+        if not self.holds:
+            return self.base_profile
+        held_profiles = {h["profile"] for h in self.holds.values()}
+        if "power-saver" in held_profiles:
+            return "power-saver"
+        if "performance" in held_profiles:
+            return "performance"
+        return self.base_profile
+
+    def _emit_props_changed(self, changed: dict[str, GLib.Variant]) -> None:
+        if not self.conn or not changed:
+            return
+        payload = GLib.Variant("(sa{sv}as)", (UPOWER_BUS, changed, []))
+        try:
+            self.conn.emit_signal(
+                None, UPOWER_PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged", payload
+            )
+        except Exception as exc:
+            LOG.debug("emit UPOWER PropertiesChanged error: %s", exc)
+        payload_legacy = GLib.Variant("(sa{sv}as)", (LEGACY_BUS, changed, []))
+        try:
+            self.conn.emit_signal(
+                None, LEGACY_PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged", payload_legacy
+            )
+        except Exception as exc:
+            LOG.debug("emit LEGACY PropertiesChanged error: %s", exc)
+
+    def _emit_profile_released(self, cookie: int, dest: str) -> None:
+        if not self.conn:
+            return
+        for path, iface in ((UPOWER_PATH, UPOWER_BUS), (LEGACY_PATH, LEGACY_BUS)):
+            try:
+                self.conn.emit_signal(dest, path, iface, "ProfileReleased", GLib.Variant("(u)", (cookie,)))
+            except Exception as exc:
+                LOG.debug("emit ProfileReleased(%s) error: %s", iface, exc)
+
+    def _holds_variant(self) -> GLib.Variant:
+        items = [
+            {
+                "ApplicationId": GLib.Variant("s", h["app_id"]),
+                "Profile": GLib.Variant("s", h["profile"]),
+                "Reason": GLib.Variant("s", h["reason"]),
+            }
+            for h in self.holds.values()
+        ]
+        return GLib.Variant("aa{sv}", items)
+
+    def _profiles_variant(self) -> GLib.Variant:
+        items = [
+            {
+                "Profile": GLib.Variant("s", p),
+                "Driver": GLib.Variant("s", "y2q-sm8250"),
+            }
+            for p in PROFILE_ORDER
+        ]
+        return GLib.Variant("aa{sv}", items)
+
+    def set_user_profile(self, name: str) -> None:
+        if name not in PROFILES:
+            raise ValueError(f"Invalid profile: {name}")
+        changed: dict[str, GLib.Variant] = {}
+        if self.holds:
+            old_holds = list(self.holds.items())
+            self.holds.clear()
+            for cookie, info in old_holds:
+                self._emit_profile_released(cookie, info["sender"])
+            changed["ActiveProfileHolds"] = self._holds_variant()
+        self.base_profile = name
+        self._save_profile(name)
+        if self.active_profile != name:
+            self.active_profile = name
+            changed["ActiveProfile"] = GLib.Variant("s", self.active_profile)
+        if apply_hardware_profile(self.active_profile):
+            self.gpu_synced_profile = self.active_profile
+        else:
+            self.gpu_synced_profile = ""
+        self._emit_props_changed(changed)
+
+    def _recompute_from_holds(self) -> None:
+        new_active = self._effective_profile()
+        changed: dict[str, GLib.Variant] = {"ActiveProfileHolds": self._holds_variant()}
+        if new_active != self.active_profile:
+            self.active_profile = new_active
+            if apply_hardware_profile(self.active_profile):
+                self.gpu_synced_profile = self.active_profile
+            else:
+                self.gpu_synced_profile = ""
+            changed["ActiveProfile"] = GLib.Variant("s", self.active_profile)
+        self._emit_props_changed(changed)
+
+    def on_method_call(self, conn, sender, obj_path, iface, method, params, invocation):
+        try:
+            if method == "HoldProfile":
+                profile, reason, app_id = params.unpack()
+                if profile not in ("power-saver", "performance"):
+                    invocation.return_dbus_error(
+                        "org.freedesktop.DBus.Error.InvalidArgs",
+                        f"Unsupported hold profile: {profile}",
+                    )
+                    return
+                cookie = self.next_cookie
+                self.next_cookie += 1
+                self.holds[cookie] = {
+                    "profile": profile,
+                    "reason": reason,
+                    "app_id": app_id,
+                    "sender": sender,
+                }
+                self._recompute_from_holds()
+                invocation.return_value(GLib.Variant("(u)", (cookie,)))
+            elif method == "ReleaseProfile":
+                (cookie,) = params.unpack()
+                if cookie not in self.holds:
+                    invocation.return_dbus_error(
+                        "org.freedesktop.DBus.Error.InvalidArgs",
+                        f"Unknown hold cookie: {cookie}",
+                    )
+                    return
+                del self.holds[cookie]
+                self._recompute_from_holds()
+                invocation.return_value(None)
+            else:
+                invocation.return_dbus_error(
+                    "org.freedesktop.DBus.Error.UnknownMethod",
+                    f"Unknown method: {method}",
+                )
+        except Exception as exc:
+            LOG.exception("D-Bus method %s failed", method)
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.Failed", str(exc))
+
+    def on_get_property(self, conn, sender, obj_path, iface, prop):
+        if prop == "ActiveProfile":
+            return GLib.Variant("s", self.active_profile)
+        if prop == "PerformanceInhibited":
+            return GLib.Variant("s", "")
+        if prop == "PerformanceDegraded":
+            return GLib.Variant("s", self.degraded)
+        if prop == "Profiles":
+            return self._profiles_variant()
+        if prop == "Actions":
+            return GLib.Variant("as", [])
+        if prop == "ActiveProfileHolds":
+            return self._holds_variant()
+        if prop == "Version":
+            return GLib.Variant("s", VERSION)
+        return None
+
+    def on_set_property(self, conn, sender, obj_path, iface, prop, value):
+        if prop == "ActiveProfile":
+            target = value.get_string()
+            if target not in PROFILES:
+                return False
+            self.set_user_profile(target)
+            return True
+        return False
+
+    def on_name_owner_changed(self, conn, sender, path, iface, sig, params):
+        name, old_owner, new_owner = params.unpack()
+        if not new_owner and old_owner:
+            drop = [c for c, h in self.holds.items() if h["sender"] == old_owner]
+            if drop:
+                for c in drop:
+                    del self.holds[c]
+                self._recompute_from_holds()
+
+    def on_periodic_tick(self) -> bool:
+        # 1. Re-apply GPU settings once if drm/msm finished probing after boot
+        if self.gpu_synced_profile != self.active_profile:
+            if apply_gpu_profile(PROFILES[self.active_profile]["gpu"]):
+                self.gpu_synced_profile = self.active_profile
+        # 2. Re-apply cgroup uclamp hints in case user session / gnome-shell started late
+        apply_cgroups(PROFILES[self.active_profile]["cgroups"])
+        # 3. Update thermal degradation property for GNOME Settings
+        deg = detect_thermal_degraded()
+        if deg != self.degraded:
+            self.degraded = deg
+            self._emit_props_changed({"PerformanceDegraded": GLib.Variant("s", self.degraded)})
+        return True
+
+    def on_bus_acquired(self, conn, name):
+        if self.conn is not None:
+            return
+        self.conn = conn
+        for path, iface in ((UPOWER_PATH, UPOWER_BUS), (LEGACY_PATH, LEGACY_BUS)):
+            node_info = Gio.DBusNodeInfo.new_for_xml(IFACE_XML_TEMPLATE.format(iface=iface))
+            reg_id = conn.register_object(
+                path,
+                node_info.interfaces[0],
+                self.on_method_call,
+                self.on_get_property,
+                self.on_set_property,
+            )
+            self.reg_ids.append(reg_id)
+        self.name_watch_sub = conn.signal_subscribe(
+            "org.freedesktop.DBus",
+            "org.freedesktop.DBus",
+            "NameOwnerChanged",
+            "/org/freedesktop/DBus",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self.on_name_owner_changed,
+        )
+        LOG.info("Registered D-Bus interfaces on system bus (%s, %s)", UPOWER_BUS, LEGACY_BUS)
+
+    def run(self) -> None:
+        if apply_hardware_profile(self.active_profile):
+            self.gpu_synced_profile = self.active_profile
+
+        for bus_name in (UPOWER_BUS, LEGACY_BUS):
+            oid = Gio.bus_own_name(
+                Gio.BusType.SYSTEM,
+                bus_name,
+                Gio.BusNameOwnerFlags.NONE,
+                self.on_bus_acquired,
+                lambda c, n: LOG.info("Acquired bus name %s", n),
+                lambda c, n: LOG.warning("Lost/failed bus name %s", n),
+            )
+            self.owner_ids.append(oid)
+
+        loop = GLib.MainLoop()
+        GLib.timeout_add_seconds(5, self.on_periodic_tick)
+
+        def handle_sig(signum, _frame):
+            LOG.info("Received signal %d, exiting", signum)
+            loop.quit()
+
+        signal.signal(signal.SIGTERM, handle_sig)
+        signal.signal(signal.SIGINT, handle_sig)
+        loop.run()
+
+
+def main() -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(levelname)s %(name)s: %(message)s",
+    )
+    daemon = PowerProfilesDaemon()
+    daemon.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

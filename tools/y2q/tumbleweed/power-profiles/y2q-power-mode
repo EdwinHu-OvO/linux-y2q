@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""CLI controller and telemetry viewer for y2q-powerd (Power Saver / Balanced / Performance)."""
+
+import glob
+import sys
+from pathlib import Path
+
+from gi.repository import Gio, GLib
+
+BUS = "org.freedesktop.UPower.PowerProfiles"
+PATH = "/org/freedesktop/UPower/PowerProfiles"
+
+ALIASES = {
+    "power-saver": "power-saver",
+    "powersave": "power-saver",
+    "saver": "power-saver",
+    "eco": "power-saver",
+    "省电": "power-saver",
+    "balanced": "balanced",
+    "balance": "balanced",
+    "default": "balanced",
+    "平衡": "balanced",
+    "performance": "performance",
+    "perf": "performance",
+    "max": "performance",
+    "性能": "performance",
+}
+
+
+def read_text(path: str, default: str = "N/A") -> str:
+    try:
+        return Path(path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return default
+
+
+def dbus_proxy():
+    return Gio.DBusProxy.new_for_bus_sync(
+        Gio.BusType.SYSTEM,
+        Gio.DBusProxyFlags.NONE,
+        None,
+        BUS,
+        PATH,
+        "org.freedesktop.DBus.Properties",
+        None,
+    )
+
+
+def get_prop(proxy, name: str):
+    res = proxy.call_sync(
+        "Get",
+        GLib.Variant("(ss)", (BUS, name)),
+        Gio.DBusCallFlags.NONE,
+        3000,
+        None,
+    )
+    return res.unpack()[0]
+
+
+def set_profile(profile: str) -> None:
+    proxy = dbus_proxy()
+    proxy.call_sync(
+        "Set",
+        GLib.Variant("(ssv)", (BUS, "ActiveProfile", GLib.Variant("s", profile))),
+        Gio.DBusCallFlags.NONE,
+        3000,
+        None,
+    )
+
+
+def print_status() -> None:
+    try:
+        proxy = dbus_proxy()
+        active = get_prop(proxy, "ActiveProfile")
+        degraded = get_prop(proxy, "PerformanceDegraded") or "none"
+        profiles = [p["Profile"] for p in get_prop(proxy, "Profiles")]
+    except Exception as exc:
+        active = f"(daemon offline: {exc})"
+        degraded = "N/A"
+        profiles = []
+
+    print(f"Active Profile      : {active}  (available: {', '.join(profiles) or 'N/A'})")
+    print(f"Thermal Degraded    : {degraded}")
+    print(
+        f"EAS / cpuidle       : sched_energy_aware={read_text('/proc/sys/kernel/sched_energy_aware')} "
+        f"| cpuidle={read_text('/sys/devices/system/cpu/cpuidle/current_governor')}"
+    )
+    print(
+        f"Global uclamp       : min={read_text('/proc/sys/kernel/sched_util_clamp_min')} "
+        f"max={read_text('/proc/sys/kernel/sched_util_clamp_max')}"
+    )
+    print("CPU Clusters (SM8250 1+3+4):")
+    for pol in ("policy0", "policy4", "policy7"):
+        base = f"/sys/devices/system/cpu/cpufreq/{pol}"
+        if not Path(base).is_dir():
+            continue
+        cpus = read_text(f"{base}/related_cpus")
+        first_cpu = cpus.split()[0]
+        cap = read_text(f"/sys/devices/system/cpu/cpu{first_cpu}/cpu_capacity")
+        gov = read_text(f"{base}/scaling_governor")
+        fmin = int(read_text(f"{base}/scaling_min_freq", "0")) // 1000
+        fmax = int(read_text(f"{base}/scaling_max_freq", "0")) // 1000
+        fcur_s = read_text(f"{base}/cpuinfo_cur_freq", "") or read_text(f"{base}/scaling_cur_freq", "0")
+        fcur = int(fcur_s) // 1000 if fcur_s.isdigit() else 0
+        rl = read_text(f"{base}/schedutil/rate_limit_us")
+        print(
+            f"  {pol} (cpus {cpus:<7}, cap={cap:<4}): {gov:<9} "
+            f"cur={fcur:4d} MHz  range=[{fmin:4d}..{fmax:4d} MHz]  rate_limit={rl}us"
+        )
+
+    gbase = "/sys/class/devfreq/3d00000.gpu"
+    if Path(gbase).is_dir():
+        ggov = read_text(f"{gbase}/governor")
+        gcur = int(read_text(f"{gbase}/cur_freq", "0")) // 1000000
+        gmin = int(read_text(f"{gbase}/min_freq", "0")) // 1000000
+        gmax = int(read_text(f"{gbase}/max_freq", "0")) // 1000000
+        gpoll = read_text(f"{gbase}/polling_interval")
+        gup = read_text("/sys/kernel/debug/dri/0/devfreq/upthreshold", "n/a")
+        gdn = read_text("/sys/kernel/debug/dri/0/devfreq/downdifferential", "n/a")
+        gauto = read_text("/sys/devices/platform/soc@0/3d00000.gpu/power/autosuspend_delay_ms")
+        gpm = read_text("/sys/devices/platform/soc@0/3d00000.gpu/power/runtime_status")
+        print(
+            f"GPU (Adreno 650)    : {ggov} cur={gcur} MHz range=[{gmin}..{gmax} MHz] "
+            f"poll={gpoll}ms up/dn={gup}/{gdn} autosuspend={gauto}ms ({gpm})"
+        )
+
+    cg_rows = []
+    for unit in ("org.gnome.Shell@user.service", "pipewire.service", "background.slice"):
+        for pat in (
+            f"/sys/fs/cgroup/user.slice/user-*.slice/user@*.service/session.slice/{unit}",
+            f"/sys/fs/cgroup/user.slice/user-*.slice/user@*.service/{unit}",
+        ):
+            for cg in glob.glob(pat):
+                umin = read_text(f"{cg}/cpu.uclamp.min", "")
+                umax = read_text(f"{cg}/cpu.uclamp.max", "")
+                if umin:
+                    cg_rows.append(f"  {unit:<30}: uclamp.min={umin}  uclamp.max={umax}")
+    if cg_rows:
+        print("Desktop/Audio Cgroup uclamp:")
+        for row in cg_rows:
+            print(row)
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args or args[0] in ("status", "get", "-s", "--status"):
+        print_status()
+        return 0
+    if args[0] in ("-h", "--help", "help"):
+        print("Usage: y2q-power-mode [status | power-saver | balanced | performance]")
+        return 0
+    target = ALIASES.get(args[0].lower())
+    if not target:
+        print(f"Unknown mode '{args[0]}'. Use: power-saver | balanced | performance | status", file=sys.stderr)
+        return 2
+    set_profile(target)
+    print_status()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
